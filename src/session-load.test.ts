@@ -39,6 +39,7 @@ function createAgent(
   discoverModels: () => DiscoveredAmpModel[] = () => [{ modelId: 'anthropic/claude-opus-5-5', name: 'Claude Opus 5.5' }],
 ): InstanceType<typeof AmpAcpAgent> {
   return new AmpAcpAgent(mockClient, createAmpTransport('sdk'), {
+    listAmpThreads: async () => [],
     orbTransport: {
       name: 'sdk',
       async *execute({ options }) {
@@ -247,6 +248,7 @@ describe('AmpAcpAgent session/load', () => {
       exportThread: fakeExport,
       discoverPluginModes: () => [],
       discoverModels: () => [],
+      listAmpThreads: async () => [],
     });
     await second.initialize({ protocolVersion: 1, clientCapabilities: {} });
     await second.loadSession({ sessionId: session.sessionId, cwd: '/tmp', mcpServers: [] });
@@ -281,6 +283,7 @@ describe('AmpAcpAgent session/load', () => {
       exportThread: failingExport,
       discoverPluginModes: () => [],
       discoverModels: () => [],
+      listAmpThreads: async () => [],
     });
     await second.initialize({ protocolVersion: 1, clientCapabilities: {} });
     const loaded = await second.loadSession({ sessionId: session.sessionId, cwd: '/tmp', mcpServers: [] });

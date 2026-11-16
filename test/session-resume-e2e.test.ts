@@ -94,6 +94,7 @@ function spawnAdapter() {
       ...globalThis.process.env,
       AMP_ACP_TRANSPORT: 'cli',
       AMP_CLI_PATH: fakeAmpPath,
+      AMP_ACP_LIST_AMP_THREADS: '0',
       AMP_ACP_STATE_DIR: stateDir,
       AMP_ACP_DISABLE_PLUGIN_LIST: '1',
       AMP_FAKE_LOG: fakeLogPath,

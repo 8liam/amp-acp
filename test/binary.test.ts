@@ -1,5 +1,7 @@
 import { describe, it, expect, beforeAll, afterAll } from 'bun:test';
 import { spawn, type ChildProcess } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 
 const BINARY_PATH = path.resolve(__dirname, '../dist/amp-acp-test');
@@ -62,11 +64,19 @@ function sendAndWait(
 }
 
 describe('Binary integration tests', () => {
+  let configHome = '';
+
   beforeAll(() => {
     // Scrub ambient Amp credentials: these protocol tests exercise the
     // unauthenticated paths, so the binary must not inherit a developer's or
-    // an orb's AMP_API_KEY.
-    const childEnv = { ...process.env, AMP_ACP_LIST_AMP_THREADS: '0' };
+    // an orb's AMP_API_KEY, nor the key stored by `amp-acp --setup`.
+    configHome = fs.mkdtempSync(path.join(os.tmpdir(), 'amp-acp-binary-'));
+    const childEnv = {
+      ...process.env,
+      AMP_ACP_LIST_AMP_THREADS: '0',
+      XDG_CONFIG_HOME: configHome,
+      APPDATA: configHome,
+    };
     delete childEnv.AMP_API_KEY;
     proc = spawn(BINARY_PATH, [], {
       stdio: ['pipe', 'pipe', 'ignore'],
@@ -91,6 +101,7 @@ describe('Binary integration tests', () => {
     if (proc) {
       proc.kill();
     }
+    fs.rmSync(configHome, { recursive: true, force: true });
   });
 
   it.each([{}, { auth: { terminal: false } }, { terminal: true }])(

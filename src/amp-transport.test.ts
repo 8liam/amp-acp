@@ -115,6 +115,23 @@ function handleLine(line) {
     }));
     return;
   }
+  if (prompt === 'go silent') return;
+  if (prompt === 'slow tool') {
+    console.log(JSON.stringify({
+      type: 'assistant',
+      parent_tool_use_id: null,
+      message: { content: [{ type: 'tool_use', id: 'toolu_slow', name: 'Bash', input: { cmd: 'sleep' } }], stop_reason: 'tool_use' },
+    }));
+    setTimeout(() => {
+      console.log(JSON.stringify({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'toolu_slow', content: 'done' }] } }));
+      console.log(JSON.stringify({
+        type: 'assistant',
+        parent_tool_use_id: null,
+        message: { content: [{ type: 'text', text: 'slow done' }], stop_reason: 'end_turn' },
+      }));
+    }, 400);
+    return;
+  }
   if (prompt === 'pause') {
     console.log(JSON.stringify({
       type: 'assistant',
@@ -145,8 +162,11 @@ function handleLine(line) {
 
 const transports: AmpTransport[] = [];
 
-function fixtureTransport(preserveCancelledProcess = true): AmpTransport {
-  const transport = createCliTransport(process.execPath, [fixturePath], preserveCancelledProcess);
+function fixtureTransport(
+  preserveCancelledProcess = true,
+  tuning?: Parameters<typeof createCliTransport>[3],
+): AmpTransport {
+  const transport = createCliTransport(process.execPath, [fixturePath], preserveCancelledProcess, tuning);
   transports.push(transport);
   return transport;
 }
@@ -751,6 +771,30 @@ describe('Amp CLI hang guards', () => {
     expect(content[1].text).toContain('1. Postgres: relational');
     expect(content[1].text).toContain('2. SQLite');
     expect(() => process.kill(init.process_id, 0)).toThrow();
+  }, 3000);
+
+  it('ends a silent turn with an error and stops the CLI', async () => {
+    const transport = fixtureTransport(false, { idleTimeoutMs: 100 });
+    const iterator = transport.execute({
+      sessionId: 'session-idle',
+      prompt: 'go silent',
+      options: { ...baseOptions, cwd: fixtureDir },
+      signal: new AbortController().signal,
+    })[Symbol.asyncIterator]();
+    const init = (await iterator.next()).value as AmpStreamMessage & { process_id: number };
+    await expect(collect({ [Symbol.asyncIterator]: () => iterator })).rejects.toThrow('Amp CLI sent no output');
+    expect(() => process.kill(init.process_id, 0)).toThrow();
+  }, 3000);
+
+  it('keeps waiting while a tool runs without output', async () => {
+    const transport = fixtureTransport(false, { idleTimeoutMs: 100 });
+    const messages = await collect(transport.execute({
+      sessionId: 'session-slow-tool',
+      prompt: 'slow tool',
+      options: { ...baseOptions, cwd: fixtureDir },
+      signal: new AbortController().signal,
+    }));
+    expect(messages.at(-1)).toMatchObject({ message: { content: [{ text: 'slow done' }] } });
   }, 3000);
 });
 

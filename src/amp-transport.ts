@@ -6,7 +6,7 @@ import { createInterface } from 'node:readline';
 import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { BLOCKING_AMP_TOOLS } from './config.js';
+import { AMP_IDLE_TIMEOUT_MS, BLOCKING_AMP_TOOLS } from './config.js';
 
 const attachmentDirs = new Set<string>();
 let attachmentCleanupInstalled = false;
@@ -397,6 +397,27 @@ function isPromptEcho(message: AmpStreamMessage, prompt: string): boolean {
   return text === prompt;
 }
 
+function contentParts(message: AmpStreamMessage): Record<string, unknown>[] {
+  const content = message.message?.content;
+  if (!Array.isArray(content)) return [];
+  return content.filter((part): part is Record<string, unknown> => typeof part === 'object' && part !== null);
+}
+
+/** Tracks tool calls Amp started and has not answered; they may run silently for a long time. */
+function trackOpenTools(openToolIds: Set<string>, message: AmpStreamMessage): void {
+  for (const part of contentParts(message)) {
+    if (message.type === 'assistant' && part.type === 'tool_use' && typeof part.id === 'string') {
+      openToolIds.add(part.id);
+    } else if (message.type === 'user' && part.type === 'tool_result' && typeof part.tool_use_id === 'string') {
+      openToolIds.delete(part.tool_use_id);
+    }
+  }
+}
+
+function formatDuration(ms: number): string {
+  return ms >= 60_000 ? `${ms / 60_000} minutes` : `${ms} ms`;
+}
+
 function isPromptComplete(message: AmpStreamMessage): boolean {
   const stopReason = message.message?.stop_reason;
   return message.type === 'result' || (
@@ -536,10 +557,15 @@ async function* runOneShot(
   }
 }
 
+export interface CliTransportTuning {
+  idleTimeoutMs?: number;
+}
+
 export function createCliTransport(
   command = process.env.AMP_CLI_PATH ?? 'amp',
   commandArgs: string[] = [],
   preserveCancelledProcess = process.env.AMP_ACP_CANCEL_MODE === 'steer',
+  { idleTimeoutMs = AMP_IDLE_TIMEOUT_MS }: CliTransportTuning = {},
 ): AmpTransport {
   const sessions = new Map<string, CliSession>();
 
@@ -633,6 +659,32 @@ export function createCliTransport(
     }
   };
 
+  // A step that reconciles the turn from Amp's server state belongs here, before giving up.
+  const giveUpOnIdle = async (sessionId: string): Promise<Error> => {
+    await terminateSession(sessionId);
+    return new Error(
+      `Amp CLI sent no output for ${formatDuration(idleTimeoutMs)} while no tool was running; ended the turn and stopped Amp`,
+    );
+  };
+
+  const nextMessage = async (
+    session: CliSession,
+    request: AmpExecutionRequest,
+    openToolIds: ReadonlySet<string>,
+  ): Promise<QueuedMessage> => {
+    if (openToolIds.size > 0) return session.queue.shift(request.signal);
+    const idle = new AbortController();
+    const timer = setTimeout(() => idle.abort(), idleTimeoutMs);
+    try {
+      return await session.queue.shift(AbortSignal.any([request.signal, idle.signal]));
+    } catch (error) {
+      if (idle.signal.aborted && !request.signal.aborted) throw await giveUpOnIdle(request.sessionId);
+      throw error;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
   const transport: AmpTransport = {
     name: 'cli',
     supportsSteering: preserveCancelledProcess,
@@ -660,9 +712,11 @@ export function createCliTransport(
       try {
         let promptEchoed = false;
         let lastEchoedSequence = 0;
+        const openToolIds = new Set<string>();
         for (;;) {
-          const queued = await session.queue.shift(request.signal);
+          const queued = await nextMessage(session, request, openToolIds);
           const { message } = queued;
+          trackOpenTools(openToolIds, message);
           if (queued.promptSequence !== undefined && queued.promptSequence >= promptSequence) {
             promptEchoed = true;
             lastEchoedSequence = queued.promptSequence;

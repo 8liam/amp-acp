@@ -19,6 +19,9 @@ export const AMP_RECONCILE_SILENCE_MS = 90 * 1000;
 /** How often a silent turn checks the wall clock for the reconcile threshold. */
 export const AMP_RECONCILE_CHECK_MS = 15 * 1000;
 
+/** A silent-turn check firing this much later than scheduled means the machine slept. */
+export const AMP_WAKE_LATENESS_MS = 10 * 1000;
+
 /** Give up on one `amp threads export` of a silent turn after this long and keep waiting. */
 export const AMP_RECONCILE_EXPORT_TIMEOUT_MS = 30 * 1000;
 

@@ -1105,6 +1105,47 @@ describe('Amp CLI reconcile from thread export', () => {
     }))).rejects.toThrow('send your message again');
   }, 3000);
 
+  it('gives Amp a full idle period to reconnect after the machine wakes', async () => {
+    const realDateNow = Date.now;
+    const realPerformanceNow = performance.now.bind(performance);
+    let slept = 0;
+    Date.now = () => realDateNow() + slept;
+    performance.now = () => realPerformanceNow() + slept;
+    try {
+      let exports = 0;
+      const transport = fixtureTransport(false, {
+        idleTimeoutMs: 300,
+        reconcileSilenceMs: 60 * 60 * 1000,
+        reconcileCheckMs: 20,
+        wakeLatenessMs: 1000,
+        exportThread: async () => {
+          exports++;
+          return { messages: [promptMessage('go silent')] };
+        },
+      });
+      const controller = new AbortController();
+      const iterator = transport.execute({
+        sessionId: 'session-wake',
+        prompt: 'go silent',
+        options: { ...baseOptions, cwd: fixtureDir },
+        signal: controller.signal,
+      })[Symbol.asyncIterator]();
+      await iterator.next();
+      expect((await iterator.next()).value).toMatchObject({ type: 'user' });
+      const pending = iterator.next();
+      pending.catch(() => {});
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      slept = 2 * 60 * 60 * 1000;
+      while (exports === 0) await new Promise((resolve) => setTimeout(resolve, 10));
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      controller.abort();
+      await expect(pending).rejects.toThrow('cancelled');
+    } finally {
+      Date.now = realDateNow;
+      performance.now = realPerformanceNow;
+    }
+  }, 3000);
+
   it('emits only the messages the stream missed', async () => {
     const transport = fixtureTransport(false, {
       ...reconcileTuning,

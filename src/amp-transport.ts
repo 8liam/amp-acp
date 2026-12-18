@@ -14,6 +14,7 @@ import {
   AMP_RECONCILE_EXPORT_TIMEOUT_MS,
   AMP_RECONCILE_SILENCE_MS,
   AMP_STDERR_MAX_BYTES,
+  AMP_WAKE_LATENESS_MS,
   BLOCKING_AMP_TOOLS,
 } from './config.js';
 import {
@@ -712,6 +713,7 @@ export interface CliTransportTuning {
   reconcileSilenceMs?: number;
   reconcileCheckMs?: number;
   reconcileExportTimeoutMs?: number;
+  wakeLatenessMs?: number;
   exportThread?: ThreadHistoryExporter;
 }
 
@@ -727,6 +729,7 @@ export function createCliTransport(
     reconcileSilenceMs = AMP_RECONCILE_SILENCE_MS,
     reconcileCheckMs = AMP_RECONCILE_CHECK_MS,
     reconcileExportTimeoutMs = AMP_RECONCILE_EXPORT_TIMEOUT_MS,
+    wakeLatenessMs = AMP_WAKE_LATENESS_MS,
     exportThread = exportThreadHistory,
   }: CliTransportTuning = {},
 ): AmpTransport {
@@ -892,7 +895,7 @@ export function createCliTransport(
     forwarded: number,
     promptEchoed: boolean,
   ): Promise<TurnStep> => {
-    const idleStart = performance.now();
+    let idleStart = performance.now();
     // Wall clock, so time the machine slept counts as silence.
     let reconcileAt = Date.now() + reconcileSilenceMs;
     for (;;) {
@@ -901,7 +904,9 @@ export function createCliTransport(
         : idleTimeoutMs - (performance.now() - idleStart);
       if (idleLeft <= 0) throw await giveUpOnIdle(request.sessionId);
       const tick = new AbortController();
-      const timer = setTimeout(() => tick.abort(), Math.min(reconcileCheckMs, idleLeft));
+      const tickMs = Math.min(reconcileCheckMs, idleLeft);
+      const tickDueAt = Date.now() + tickMs;
+      const timer = setTimeout(() => tick.abort(), tickMs);
       try {
         return { queued: await session.queue.shift(AbortSignal.any([request.signal, tick.signal])) };
       } catch (error) {
@@ -909,6 +914,8 @@ export function createCliTransport(
       } finally {
         clearTimeout(timer);
       }
+      // After sleep, give Amp a full idle period to reconnect before giving up.
+      if (Date.now() - tickDueAt > wakeLatenessMs) idleStart = performance.now();
       if (Date.now() < reconcileAt) continue;
       const reconciled = await reconcile(session, request, promptText, forwarded, promptEchoed);
       if (reconciled) return { reconciled };

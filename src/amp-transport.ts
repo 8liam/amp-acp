@@ -11,6 +11,7 @@ import {
   AMP_IDLE_TIMEOUT_MS,
   AMP_KILL_GRACE_MS,
   AMP_RECONCILE_CHECK_MS,
+  AMP_RECONCILE_EXPORT_TIMEOUT_MS,
   AMP_RECONCILE_SILENCE_MS,
   AMP_STDERR_MAX_BYTES,
   BLOCKING_AMP_TOOLS,
@@ -669,6 +670,7 @@ export interface CliTransportTuning {
   killGraceMs?: number;
   reconcileSilenceMs?: number;
   reconcileCheckMs?: number;
+  reconcileExportTimeoutMs?: number;
   exportThread?: ThreadHistoryExporter;
 }
 
@@ -683,6 +685,7 @@ export function createCliTransport(
     killGraceMs = AMP_KILL_GRACE_MS,
     reconcileSilenceMs = AMP_RECONCILE_SILENCE_MS,
     reconcileCheckMs = AMP_RECONCILE_CHECK_MS,
+    reconcileExportTimeoutMs = AMP_RECONCILE_EXPORT_TIMEOUT_MS,
     exportThread = exportThreadHistory,
   }: CliTransportTuning = {},
 ): AmpTransport {
@@ -805,17 +808,30 @@ export function createCliTransport(
     request: AmpExecutionRequest,
     promptText: string,
     forwarded: number,
+    promptEchoed: boolean,
   ): Promise<AmpStreamMessage[] | null> => {
     const { threadId } = session;
     if (!threadId) {
       await terminateSession(request.sessionId);
       throw new Error('Amp lost its connection before the thread started; send your message again.');
     }
+    // Without the echo, a matching prompt in the export may be an earlier turn's.
+    if (!promptEchoed) {
+      await terminateSession(request.sessionId);
+      throw new Error('Amp lost its connection before it received your message; send your message again.');
+    }
     const outputLines = session.outputLines;
     let messages: ExportedThreadMessage[];
+    const limit = AbortSignal.any([request.signal, AbortSignal.timeout(reconcileExportTimeoutMs)]);
+    const exported = exportThread(threadId, request.options.cwd);
+    exported.catch(() => {});
     try {
-      messages = normalizeExport(await exportThread(threadId, request.options.cwd)).messages;
+      messages = normalizeExport(await Promise.race([
+        exported,
+        new Promise<never>((_, reject) => limit.addEventListener('abort', () => reject(limit.reason), { once: true })),
+      ])).messages;
     } catch (error) {
+      if (request.signal.aborted) throw abortedError();
       console.error('[amp] could not read the thread of a silent turn; still waiting', error);
       return null;
     }
@@ -833,6 +849,7 @@ export function createCliTransport(
     openToolIds: ReadonlySet<string>,
     promptText: string,
     forwarded: number,
+    promptEchoed: boolean,
   ): Promise<TurnStep> => {
     const idleStart = performance.now();
     // Wall clock, so time the machine slept counts as silence.
@@ -852,7 +869,7 @@ export function createCliTransport(
         clearTimeout(timer);
       }
       if (Date.now() < reconcileAt) continue;
-      const reconciled = await reconcile(session, request, promptText, forwarded);
+      const reconciled = await reconcile(session, request, promptText, forwarded, promptEchoed);
       if (reconciled) return { reconciled };
       reconcileAt = Date.now() + reconcileSilenceMs;
     }
@@ -889,7 +906,7 @@ export function createCliTransport(
         let forwarded = 0;
         const openToolIds = new Set<string>();
         for (;;) {
-          const step = await nextStep(session, request, openToolIds, promptText, forwarded);
+          const step = await nextStep(session, request, openToolIds, promptText, forwarded, promptEchoed);
           if ('reconciled' in step) {
             yield* step.reconciled;
             return;

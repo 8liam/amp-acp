@@ -1003,6 +1003,45 @@ describe('Amp CLI reconcile from thread export', () => {
     }))).rejects.toThrow('Amp lost its connection before the thread started; send your message again.');
   }, 3000);
 
+  it('stops waiting on a hung export when the turn is cancelled', async () => {
+    let exportStarted = false;
+    const transport = fixtureTransport(false, {
+      ...reconcileTuning,
+      exportThread: () => {
+        exportStarted = true;
+        return new Promise(() => {});
+      },
+    });
+    const controller = new AbortController();
+    const turn = collect(transport.execute({
+      sessionId: 'session-reconcile-hung-export',
+      prompt: 'go silent',
+      options: { ...baseOptions, cwd: fixtureDir },
+      signal: controller.signal,
+    }));
+    while (!exportStarted) await new Promise((resolve) => setTimeout(resolve, 10));
+    controller.abort();
+    await expect(turn).rejects.toThrow('cancelled');
+  }, 3000);
+
+  it('does not take an earlier reply to the same prompt as this turn\'s answer', async () => {
+    const transport = fixtureTransport(false, {
+      ...reconcileTuning,
+      exportThread: async () => ({
+        messages: [
+          promptMessage('stall before init'),
+          assistantMessage(2, [{ type: 'text', text: 'old reply' }], 'end_turn'),
+        ],
+      }),
+    });
+    await expect(collect(transport.execute({
+      sessionId: 'session-reconcile-repeat',
+      prompt: 'stall before init',
+      options: { ...baseOptions, cwd: fixtureDir, continue: 'T-cli-test' },
+      signal: new AbortController().signal,
+    }))).rejects.toThrow('send your message again');
+  }, 3000);
+
   it('emits only the messages the stream missed', async () => {
     const transport = fixtureTransport(false, {
       ...reconcileTuning,

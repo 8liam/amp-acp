@@ -562,16 +562,59 @@ function missedTurnMessages(
   return turn.slice(forwarded);
 }
 
-/** SIGTERM, then SIGKILL if the process is still running after the grace period. */
-function killChild(child: ChildProcessWithoutNullStreams, graceMs: number): void {
-  if (child.exitCode !== null || child.signalCode !== null) return;
-  if (process.platform === 'win32') {
-    child.kill('SIGKILL');
-    return;
+/**
+ * Amp runs in its own process group on POSIX so a kill also reaches its MCP
+ * servers and shell commands. Windows gets no `detached`: it would open a
+ * console window; `taskkill /T` walks the tree there instead.
+ */
+function spawnAmp(command: string, args: string[], options: AmpExecutionOptions): ChildProcessWithoutNullStreams {
+  return spawn(command, args, {
+    cwd: options.cwd,
+    env: { ...process.env, ...options.env },
+    stdio: ['pipe', 'pipe', 'pipe'],
+    detached: process.platform !== 'win32',
+  });
+}
+
+/** Whether any process of the group was there to receive the signal. */
+function signalGroup(pid: number, signal: NodeJS.Signals | 0): boolean {
+  try {
+    process.kill(-pid, signal);
+    return true;
+  } catch {
+    return false;
   }
-  const timer = setTimeout(() => child.kill('SIGKILL'), graceMs);
-  child.once('exit', () => clearTimeout(timer));
-  child.kill('SIGTERM');
+}
+
+/**
+ * SIGTERM Amp's process group, then SIGKILL whatever of it is still running
+ * after the grace period. Resolves once the group is gone or was SIGKILLed.
+ */
+function killChild(child: ChildProcessWithoutNullStreams, graceMs: number): Promise<void> {
+  const { pid } = child;
+  if (pid === undefined) return Promise.resolve();
+  if (process.platform === 'win32') {
+    if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
+    const exited = new Promise<void>((resolve) => child.once('exit', () => resolve()));
+    const taskkill = spawn('taskkill', ['/pid', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+    taskkill.once('error', () => child.kill('SIGKILL'));
+    return exited;
+  }
+  // The leader may be gone while its MCP servers or shell children live on.
+  if (!signalGroup(pid, 'SIGTERM')) return Promise.resolve();
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      signalGroup(pid, 'SIGKILL');
+      resolve();
+    }, graceMs);
+    const leaderGone = () => {
+      if (signalGroup(pid, 0)) return;
+      clearTimeout(timer);
+      resolve();
+    };
+    if (child.exitCode !== null || child.signalCode !== null) leaderGone();
+    else child.once('exit', leaderGone);
+  });
 }
 
 /**
@@ -614,11 +657,7 @@ async function* runOneShot(
       }
     }
     signal.throwIfAborted();
-    const child = spawn(command, args, {
-      cwd: options.cwd,
-      env: { ...process.env, ...options.env },
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
+    const child = spawnAmp(command, args, options);
     const stderr: Buffer[] = [];
     child.stderr.on('data', (chunk: Buffer) => appendStderr(stderr, chunk));
     closeStdioAfterExit(child);
@@ -627,7 +666,7 @@ async function* runOneShot(
       child.once('error', reject);
       child.once('close', (code, processSignal) => resolve({ code, processSignal }));
     });
-    const abort = () => killChild(child, killGraceMs);
+    const abort = () => void killChild(child, killGraceMs);
     signal.addEventListener('abort', abort, { once: true });
 
     child.stdin.on('error', () => {});
@@ -655,7 +694,8 @@ async function* runOneShot(
       }
     } finally {
       signal.removeEventListener('abort', abort);
-      if (!child.killed && child.exitCode === null) killChild(child, killGraceMs);
+      // Also stops what Amp left running after a normal exit.
+      void killChild(child, killGraceMs);
     }
   } finally {
     if (attachmentDir) {
@@ -695,10 +735,11 @@ export function createCliTransport(
     const session = sessions.get(sessionId);
     if (!session) return Promise.resolve();
     sessions.delete(sessionId);
-    if (session.child.exitCode !== null || session.child.signalCode !== null) return Promise.resolve();
-    const closed = new Promise<void>((resolve) => session.child.once('close', () => resolve()));
-    killChild(session.child, killGraceMs);
-    return closed;
+    const { child } = session;
+    const closed = child.exitCode !== null || child.signalCode !== null
+      ? Promise.resolve()
+      : new Promise<void>((resolve) => child.once('close', () => resolve()));
+    return Promise.all([closed, killChild(child, killGraceMs)]).then(() => {});
   };
 
   const closeSession = (sessionId: string): void => {
@@ -706,11 +747,7 @@ export function createCliTransport(
   };
 
   const startSession = (sessionId: string, options: AmpExecutionOptions): CliSession => {
-    const child = spawn(command, [...commandArgs, ...buildAmpCliArgs(options)], {
-      cwd: options.cwd,
-      env: { ...process.env, ...options.env },
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
+    const child = spawnAmp(command, [...commandArgs, ...buildAmpCliArgs(options)], options);
     const session: CliSession = {
       child,
       queue: new MessageQueue(),

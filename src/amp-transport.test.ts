@@ -789,6 +789,7 @@ console.log(JSON.stringify({ type: 'result', is_error: false, result: text }));
 describe('Amp CLI hang guards', () => {
   const strayPids: number[] = [];
   let stubbornPath: string;
+  let treePath: string;
   let orphanPath: string;
 
   beforeAll(async () => {
@@ -799,6 +800,18 @@ process.on('SIGTERM', () => {});
 createInterface({ input: process.stdin }).on('line', (line) => {
   const input = JSON.parse(line);
   console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id: 'T-cli-test', process_id: process.pid }));
+  console.log(JSON.stringify({ type: 'user', message: { content: input.message.content } }));
+});
+`);
+    treePath = path.join(fixtureDir, 'tree-amp.mjs');
+    await writeFile(treePath, `
+import { createInterface } from 'node:readline';
+import { spawn } from 'node:child_process';
+process.on('SIGTERM', () => process.exit(0));
+createInterface({ input: process.stdin }).on('line', (line) => {
+  const input = JSON.parse(line);
+  const mcp = spawn(process.execPath, ['-e', "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)"], { stdio: 'ignore' });
+  console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id: 'T-cli-test', process_id: mcp.pid }));
   console.log(JSON.stringify({ type: 'user', message: { content: input.message.content } }));
 });
 `);
@@ -829,6 +842,24 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     const controller = new AbortController();
     const iterator = transport.execute({
       sessionId: 'session-stubborn',
+      prompt: 'hello',
+      options: { ...baseOptions, cwd: fixtureDir },
+      signal: controller.signal,
+    })[Symbol.asyncIterator]();
+    const init = (await iterator.next()).value as AmpStreamMessage & { process_id: number };
+    strayPids.push(init.process_id);
+    await iterator.next();
+    controller.abort();
+    await expect(iterator.next()).rejects.toThrow('Amp CLI prompt was cancelled');
+    expect(() => process.kill(init.process_id, 0)).toThrow();
+  }, 3000);
+
+  it('stops Amp\'s child processes with it, by SIGKILL if they ignore SIGTERM', async () => {
+    const transport = createCliTransport(process.execPath, [treePath], false, { killGraceMs: 100 });
+    transports.push(transport);
+    const controller = new AbortController();
+    const iterator = transport.execute({
+      sessionId: 'session-tree',
       prompt: 'hello',
       options: { ...baseOptions, cwd: fixtureDir },
       signal: controller.signal,

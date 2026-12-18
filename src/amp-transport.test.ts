@@ -283,6 +283,7 @@ process.exit(3);
       '--stream-json',
       '--stream-json-input',
       '--no-archive-after-execute',
+      '--no-ide',
     ]);
   });
 
@@ -295,6 +296,7 @@ process.exit(3);
       '--stream-json',
       '--stream-json-input',
       '--no-archive-after-execute',
+      '--no-ide',
       '--model',
       'anthropic/claude-opus-5-5',
     ]);
@@ -306,6 +308,7 @@ process.exit(3);
       '--stream-json',
       '--stream-json-input',
       '--no-archive-after-execute',
+      '--no-ide',
       '--mode',
       'acp-flash',
     ]);
@@ -326,6 +329,7 @@ process.exit(3);
       '--stream-json-thinking',
       '--stream-json-input',
       '--no-archive-after-execute',
+      '--no-ide',
       '--model',
       'anthropic/claude-opus-5-5',
       '--effort',
@@ -411,6 +415,7 @@ if (args.includes('--orb-execute')) {
         executor === 'orb' ? '--orb-execute' : '--stream-json-input',
         // The thread already pins its model; Amp rejects --model on continue.
         '--no-archive-after-execute',
+        '--no-ide',
       ]);
     } finally {
       if (originalCliPath === undefined) delete process.env.AMP_CLI_PATH;
@@ -432,6 +437,7 @@ if (args.includes('--orb-execute')) {
       '--stream-json',
       '--stream-json-input',
       '--no-archive-after-execute',
+      '--no-ide',
       '--dangerously-allow-all',
       '--mcp-config',
       '{"exa":{"url":"https://mcp.exa.ai/mcp"}}',

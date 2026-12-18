@@ -261,6 +261,8 @@ export function buildAmpCliArgs(options: AmpExecutionOptions): string[] {
     args.push('--stream-json-input');
   }
   args.push('--no-archive-after-execute');
+  // With the IDE connection on, Amp can wait for an editor before writing any output.
+  args.push('--no-ide');
   if (options.agentMode) args.push('--mode', options.agentMode);
   // Amp pins model and effort when it creates a thread and rejects both on `threads continue`.
   if (options.model && !options.continue) {

@@ -86,6 +86,15 @@ function handleLine(line) {
     }, 40);
     return;
   }
+  if (prompt === 'too large') {
+    process.stdout.write(JSON.stringify({
+      type: 'result',
+      subtype: 'error_during_execution',
+      is_error: true,
+      error: 'Execute mode input is too large to send safely',
+    }) + '\\n', () => process.exit(1));
+    return;
+  }
   console.log(JSON.stringify({ type: 'user', message: { content: input.message.content } }));
   if (prompt === 'malformed') {
     process.stdout.write('not-json\\n');
@@ -784,6 +793,16 @@ describe('Amp CLI hang guards', () => {
     const init = (await iterator.next()).value as AmpStreamMessage & { process_id: number };
     await expect(collect({ [Symbol.asyncIterator]: () => iterator })).rejects.toThrow('Amp CLI sent no output');
     expect(() => process.kill(init.process_id, 0)).toThrow();
+  }, 3000);
+
+  it('reports the Amp error that came before the prompt echo when the CLI exits', async () => {
+    const transport = fixtureTransport(false);
+    await expect(collect(transport.execute({
+      sessionId: 'session-too-large',
+      prompt: 'too large',
+      options: { ...baseOptions, cwd: fixtureDir },
+      signal: new AbortController().signal,
+    }))).rejects.toThrow('Amp CLI process exited with code 1: Execute mode input is too large to send safely');
   }, 3000);
 
   it('keeps waiting while a tool runs without output', async () => {

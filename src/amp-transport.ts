@@ -354,6 +354,8 @@ interface CliSession {
   stderr: Buffer[];
   nextPromptSequence: number;
   pendingPromptEchoes: { prompt: string; sequence: number }[];
+  /** Error Amp reported before echoing a prompt, typically just before it exits. */
+  preEchoError?: string;
 }
 
 function abortedError(): Error {
@@ -366,9 +368,10 @@ function processExitError(
   code: number | null,
   processSignal: NodeJS.Signals | null,
   stderr: Buffer[],
+  ampError?: string,
 ): Error {
   if (code === null) return new Error(`Amp CLI process was killed by signal ${processSignal ?? 'unknown'}`);
-  const details = Buffer.concat(stderr).toString().trim();
+  const details = [ampError, Buffer.concat(stderr).toString().trim()].filter(Boolean).join('\n');
   return new Error(`Amp CLI process exited with code ${code}${details ? `: ${details}` : ''}`);
 }
 
@@ -611,6 +614,12 @@ export function createCliTransport(
           if (!line.trim()) continue;
           try {
             const message = JSON.parse(line) as AmpStreamMessage;
+            if (
+              message.type === 'result' && message.is_error && typeof message.error === 'string' &&
+              session.pendingPromptEchoes.length > 0
+            ) {
+              session.preEchoError = message.error;
+            }
             const pendingIndex = session.pendingPromptEchoes.findIndex(
               (pending) => isPromptEcho(message, pending.prompt),
             );
@@ -631,7 +640,7 @@ export function createCliTransport(
     child.once('error', failSession);
     child.once('close', (code, processSignal) => {
       if (sessions.get(sessionId) === session) sessions.delete(sessionId);
-      session.queue.fail(processExitError(code, processSignal, session.stderr));
+      session.queue.fail(processExitError(code, processSignal, session.stderr, session.preEchoError));
     });
     return session;
   };

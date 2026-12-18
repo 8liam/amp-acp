@@ -52,6 +52,7 @@ function handleLine(line) {
     console.error('fixture failure');
     process.exit(2);
   }
+  if (prompt === 'stall before init') return;
   if (!initialized) {
     initialized = true;
     const init = () => console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id: 'T-cli-test', process_id: process.pid }));
@@ -129,6 +130,14 @@ function handleLine(line) {
     return;
   }
   if (prompt === 'go silent') return;
+  if (prompt === 'tool then silent') {
+    console.log(JSON.stringify({
+      type: 'assistant',
+      parent_tool_use_id: null,
+      message: { content: [{ type: 'tool_use', id: 'toolu_lost', name: 'Bash', input: { cmd: 'ls' } }], stop_reason: 'tool_use' },
+    }));
+    return;
+  }
   if (prompt === 'slow tool') {
     console.log(JSON.stringify({
       type: 'assistant',
@@ -904,6 +913,125 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       signal: new AbortController().signal,
     }));
     expect(messages.at(-1)).toMatchObject({ message: { content: [{ text: 'slow done' }] } });
+  }, 3000);
+});
+
+describe('Amp CLI reconcile from thread export', () => {
+  const reconcileTuning = { reconcileSilenceMs: 50, reconcileCheckMs: 10 };
+  const promptMessage = (text: string) => ({ role: 'user', messageId: 1, content: [{ type: 'text', text }] });
+  const assistantMessage = (messageId: number, content: unknown[], stopReason: string) => ({
+    role: 'assistant',
+    messageId,
+    state: { type: 'complete', stopReason },
+    content,
+  });
+
+  it('emits the missed reply once and ends the turn when the export shows it finished', async () => {
+    const calls: string[] = [];
+    const transport = fixtureTransport(false, {
+      ...reconcileTuning,
+      exportThread: async (threadId) => {
+        calls.push(threadId);
+        return {
+          messages: [
+            promptMessage('go silent'),
+            assistantMessage(2, [{ type: 'text', text: 'missed reply' }], 'end_turn'),
+          ],
+        };
+      },
+    });
+    const iterator = transport.execute({
+      sessionId: 'session-reconcile-done',
+      prompt: 'go silent',
+      options: { ...baseOptions, cwd: fixtureDir },
+      signal: new AbortController().signal,
+    })[Symbol.asyncIterator]();
+    const init = (await iterator.next()).value as AmpStreamMessage & { process_id: number };
+    const rest = await collect({ [Symbol.asyncIterator]: () => iterator });
+    expect(calls).toEqual(['T-cli-test']);
+    expect(rest.map((message) => message.type)).toEqual(['user', 'assistant']);
+    expect(rest[1]).toMatchObject({
+      type: 'assistant',
+      session_id: 'T-cli-test',
+      message: { content: [{ type: 'text', text: 'missed reply' }], stop_reason: 'end_turn' },
+    });
+    expect(() => process.kill(init.process_id, 0)).toThrow();
+  }, 3000);
+
+  it('keeps waiting while the export shows the turn still running', async () => {
+    let calls = 0;
+    const transport = fixtureTransport(false, {
+      ...reconcileTuning,
+      exportThread: async () => {
+        calls++;
+        if (calls === 1) throw new Error('network down');
+        return {
+          messages: [
+            promptMessage('go silent'),
+            assistantMessage(2, [{ type: 'tool_use', id: 'toolu_x', name: 'Bash', input: {} }], 'tool_use'),
+          ],
+        };
+      },
+    });
+    const controller = new AbortController();
+    const iterator = transport.execute({
+      sessionId: 'session-reconcile-running',
+      prompt: 'go silent',
+      options: { ...baseOptions, cwd: fixtureDir },
+      signal: controller.signal,
+    })[Symbol.asyncIterator]();
+    await iterator.next();
+    expect((await iterator.next()).value).toMatchObject({ type: 'user' });
+    let settled = false;
+    const pending = iterator.next().finally(() => { settled = true; });
+    while (calls < 3) await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(settled).toBe(false);
+    controller.abort();
+    await expect(pending).rejects.toThrow('cancelled');
+  }, 3000);
+
+  it('fails the turn when Amp went silent before the thread started', async () => {
+    const transport = fixtureTransport(false, {
+      ...reconcileTuning,
+      exportThread: async () => { throw new Error('no export without a thread'); },
+    });
+    await expect(collect(transport.execute({
+      sessionId: 'session-reconcile-no-thread',
+      prompt: 'stall before init',
+      options: { ...baseOptions, cwd: fixtureDir },
+      signal: new AbortController().signal,
+    }))).rejects.toThrow('Amp lost its connection before the thread started; send your message again.');
+  }, 3000);
+
+  it('emits only the messages the stream missed', async () => {
+    const transport = fixtureTransport(false, {
+      ...reconcileTuning,
+      exportThread: async () => ({
+        messages: [
+          promptMessage('tool then silent'),
+          assistantMessage(2, [{ type: 'tool_use', id: 'toolu_lost', name: 'Bash', input: { cmd: 'ls' } }], 'tool_use'),
+          {
+            role: 'user',
+            messageId: 3,
+            content: [{ type: 'tool_result', toolUseID: 'toolu_lost', run: { status: 'done', result: 'files' } }],
+          },
+          assistantMessage(4, [{ type: 'text', text: 'all done' }], 'end_turn'),
+        ],
+      }),
+    });
+    const messages = await collect(transport.execute({
+      sessionId: 'session-reconcile-partial',
+      prompt: 'tool then silent',
+      options: { ...baseOptions, cwd: fixtureDir },
+      signal: new AbortController().signal,
+    }));
+    expect(messages.map((message) => message.type)).toEqual(['system', 'user', 'assistant', 'user', 'assistant']);
+    expect(messages.filter((message) => JSON.stringify(message).includes('"tool_use"'))).toHaveLength(1);
+    expect(messages[3]).toMatchObject({
+      type: 'user',
+      message: { content: [{ type: 'tool_result', tool_use_id: 'toolu_lost', content: 'files' }] },
+    });
+    expect(messages[4]).toMatchObject({ message: { content: [{ text: 'all done' }], stop_reason: 'end_turn' } });
   }, 3000);
 });
 

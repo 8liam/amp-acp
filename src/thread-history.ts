@@ -7,6 +7,8 @@ export interface ExportedThreadMessage {
   content?: unknown;
   messageId?: unknown;
   protocolMessageID?: unknown;
+  /** Assistant messages carry `{ type: 'complete', stopReason }` once finished. */
+  state?: unknown;
 }
 
 export interface ExportedThread {
@@ -20,7 +22,7 @@ export type ThreadHistoryExporter = (
   cwd: string,
 ) => Promise<ExportedThreadMessage[] | ExportedThread>;
 
-function normalizeExport(value: ExportedThreadMessage[] | ExportedThread): ExportedThread {
+export function normalizeExport(value: ExportedThreadMessage[] | ExportedThread): ExportedThread {
   if (Array.isArray(value)) return { messages: value };
   return {
     messages: Array.isArray(value.messages) ? value.messages : [],
@@ -105,10 +107,45 @@ export async function exportThreadMessages(
 }
 
 /**
- * Convert exported thread messages into ACP session/update notifications.
- * Native exported tool results differ from the stream-JSON content shape, and
- * export IDs use protocolMessageID or legacy messageId rather than stream id.
+ * Convert one exported message to the stream-JSON shape. Native exported tool
+ * results differ from the stream-JSON content shape, and export IDs use
+ * protocolMessageID or legacy messageId rather than stream id.
  */
+export function exportedToStreamMessage(
+  message: ExportedThreadMessage,
+): { type: 'user' | 'assistant'; message: { id?: string; content: unknown } } | null {
+  if (message.role !== 'user' && message.role !== 'assistant') return null;
+  const nativeId = typeof message.protocolMessageID === 'string' ? message.protocolMessageID.trim() : '';
+  const legacyId = typeof message.messageId === 'string'
+    ? message.messageId.trim()
+    : typeof message.messageId === 'number' && Number.isInteger(message.messageId) && message.messageId >= 0
+      ? String(message.messageId)
+      : '';
+  const id = nativeId || legacyId || undefined;
+  const content = Array.isArray(message.content)
+    ? message.content.flatMap((block: unknown) => {
+      if (
+        !block || typeof block !== 'object' ||
+        !('type' in block) || block.type !== 'tool_result' || !('toolUseID' in block)
+      ) return [block];
+      if (typeof block.toolUseID !== 'string' || !block.toolUseID || !('run' in block)) return [];
+      const run = block.run;
+      if (
+        !run || typeof run !== 'object' ||
+        !('status' in run) || run.status !== 'done' || !('result' in run)
+      ) return [];
+      return [{
+        type: 'tool_result',
+        tool_use_id: block.toolUseID,
+        content: typeof run.result === 'string' ? run.result : JSON.stringify(run.result) ?? '',
+        is_error: false,
+      }];
+    })
+    : message.content;
+  return { type: message.role, message: { id, content } };
+}
+
+/** Convert exported thread messages into ACP session/update notifications. */
 export function historyToNotifications(
   messages: ExportedThreadMessage[],
   sessionId: string,
@@ -116,41 +153,8 @@ export function historyToNotifications(
 ): SessionNotification[] {
   const notifications: SessionNotification[] = [];
   for (const message of messages) {
-    if (message.role !== 'user' && message.role !== 'assistant') continue;
-    const nativeId = typeof message.protocolMessageID === 'string' ? message.protocolMessageID.trim() : '';
-    const legacyId = typeof message.messageId === 'string'
-      ? message.messageId.trim()
-      : typeof message.messageId === 'number' && Number.isInteger(message.messageId) && message.messageId >= 0
-        ? String(message.messageId)
-        : '';
-    const id = nativeId || legacyId || undefined;
-    const content = Array.isArray(message.content)
-      ? message.content.flatMap((block: unknown) => {
-        if (
-          !block || typeof block !== 'object' ||
-          !('type' in block) || block.type !== 'tool_result' || !('toolUseID' in block)
-        ) return [block];
-        if (typeof block.toolUseID !== 'string' || !block.toolUseID || !('run' in block)) return [];
-        const run = block.run;
-        if (
-          !run || typeof run !== 'object' ||
-          !('status' in run) || run.status !== 'done' || !('result' in run)
-        ) return [];
-        return [{
-          type: 'tool_result',
-          tool_use_id: block.toolUseID,
-          content: typeof run.result === 'string' ? run.result : JSON.stringify(run.result) ?? '',
-          is_error: false,
-        }];
-      })
-      : message.content;
-    notifications.push(
-      ...toAcpNotifications(
-        { type: message.role, message: { id, content } },
-        sessionId,
-        state,
-      ),
-    );
+    const streamMessage = exportedToStreamMessage(message);
+    if (streamMessage) notifications.push(...toAcpNotifications(streamMessage, sessionId, state));
   }
   return notifications;
 }

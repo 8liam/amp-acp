@@ -10,6 +10,15 @@ export const AMP_SETTINGS_OVERRIDE_FILE = 'amp-settings.json';
 /** End a turn when the CLI writes nothing for this long while no tool is running. */
 export const AMP_IDLE_TIMEOUT_MS = 10 * 60 * 1000;
 
+/**
+ * With no CLI output for this long (wall clock, so laptop sleep counts), read
+ * the thread from Amp's server. Above the ~84s the CLI took to reconnect itself.
+ */
+export const AMP_RECONCILE_SILENCE_MS = 90 * 1000;
+
+/** How often a silent turn checks the wall clock for the reconcile threshold. */
+export const AMP_RECONCILE_CHECK_MS = 15 * 1000;
+
 /** Time between SIGTERM and SIGKILL when stopping an Amp CLI process. */
 export const AMP_KILL_GRACE_MS = 3000;
 

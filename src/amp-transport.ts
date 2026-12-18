@@ -10,9 +10,18 @@ import {
   AMP_EXIT_STDIO_GRACE_MS,
   AMP_IDLE_TIMEOUT_MS,
   AMP_KILL_GRACE_MS,
+  AMP_RECONCILE_CHECK_MS,
+  AMP_RECONCILE_SILENCE_MS,
   AMP_STDERR_MAX_BYTES,
   BLOCKING_AMP_TOOLS,
 } from './config.js';
+import {
+  exportedToStreamMessage,
+  exportThreadHistory,
+  normalizeExport,
+  type ExportedThreadMessage,
+  type ThreadHistoryExporter,
+} from './thread-history.js';
 
 const attachmentDirs = new Set<string>();
 let attachmentCleanupInstalled = false;
@@ -382,6 +391,10 @@ interface CliSession {
   pendingPromptEchoes: { prompt: string; sequence: number }[];
   /** Error Amp reported before echoing a prompt, typically just before it exits. */
   preEchoError?: string;
+  /** Amp thread this process writes to, once known. */
+  threadId?: string;
+  /** Count of stdout lines read, to notice output that arrives during a reconcile. */
+  outputLines: number;
 }
 
 function abortedError(): Error {
@@ -510,6 +523,44 @@ function asUserChoiceTurn(message: AmpStreamMessage): AmpStreamMessage | null {
   };
 }
 
+function exportedStopReason(state: unknown): string | undefined {
+  if (typeof state !== 'object' || state === null) return undefined;
+  const { type, stopReason } = state as Record<string, unknown>;
+  return type === 'complete' && typeof stopReason === 'string' ? stopReason : undefined;
+}
+
+/**
+ * The messages of this turn the stream did not deliver, once Amp's server
+ * shows the turn finished. Stream lines carry no ids, so they are matched by
+ * position: `forwarded` messages after the prompt were already delivered.
+ */
+function missedTurnMessages(
+  messages: ExportedThreadMessage[],
+  promptText: string,
+  forwarded: number,
+): AmpStreamMessage[] | null {
+  let promptIndex = -1;
+  messages.forEach((message, index) => {
+    if (message.role === 'user' && isPromptEcho({ type: 'user', message: { content: message.content } }, promptText)) {
+      promptIndex = index;
+    }
+  });
+  if (promptIndex === -1) return null;
+  const turn = messages.slice(promptIndex + 1).flatMap((message): AmpStreamMessage[] => {
+    const streamMessage = exportedToStreamMessage(message);
+    if (!streamMessage) return [];
+    const stopReason = exportedStopReason(message.state);
+    return [{
+      type: streamMessage.type,
+      parent_tool_use_id: null,
+      message: { ...streamMessage.message, ...(stopReason ? { stop_reason: stopReason } : {}) },
+    }];
+  });
+  const last = turn.at(-1);
+  if (!last || last.type !== 'assistant' || !isPromptComplete(last)) return null;
+  return turn.slice(forwarded);
+}
+
 /** SIGTERM, then SIGKILL if the process is still running after the grace period. */
 function killChild(child: ChildProcessWithoutNullStreams, graceMs: number): void {
   if (child.exitCode !== null || child.signalCode !== null) return;
@@ -616,13 +667,24 @@ async function* runOneShot(
 export interface CliTransportTuning {
   idleTimeoutMs?: number;
   killGraceMs?: number;
+  reconcileSilenceMs?: number;
+  reconcileCheckMs?: number;
+  exportThread?: ThreadHistoryExporter;
 }
+
+type TurnStep = { queued: QueuedMessage } | { reconciled: AmpStreamMessage[] };
 
 export function createCliTransport(
   command = process.env.AMP_CLI_PATH ?? 'amp',
   commandArgs: string[] = [],
   preserveCancelledProcess = process.env.AMP_ACP_CANCEL_MODE === 'steer',
-  { idleTimeoutMs = AMP_IDLE_TIMEOUT_MS, killGraceMs = AMP_KILL_GRACE_MS }: CliTransportTuning = {},
+  {
+    idleTimeoutMs = AMP_IDLE_TIMEOUT_MS,
+    killGraceMs = AMP_KILL_GRACE_MS,
+    reconcileSilenceMs = AMP_RECONCILE_SILENCE_MS,
+    reconcileCheckMs = AMP_RECONCILE_CHECK_MS,
+    exportThread = exportThreadHistory,
+  }: CliTransportTuning = {},
 ): AmpTransport {
   const sessions = new Map<string, CliSession>();
 
@@ -652,6 +714,8 @@ export function createCliTransport(
       stderr: [],
       nextPromptSequence: 0,
       pendingPromptEchoes: [],
+      ...(typeof options.continue === 'string' ? { threadId: options.continue } : {}),
+      outputLines: 0,
     };
     sessions.set(sessionId, session);
     const failSession = (error: Error): void => {
@@ -667,8 +731,10 @@ export function createCliTransport(
         const lines = createInterface({ input: child.stdout, crlfDelay: Number.POSITIVE_INFINITY });
         for await (const line of lines) {
           if (!line.trim()) continue;
+          session.outputLines++;
           try {
             const message = JSON.parse(line) as AmpStreamMessage;
+            if (typeof message.session_id === 'string' && message.session_id) session.threadId = message.session_id;
             if (
               message.type === 'result' && message.is_error && typeof message.error === 'string' &&
               session.pendingPromptEchoes.length > 0
@@ -723,7 +789,6 @@ export function createCliTransport(
     }
   };
 
-  // A step that reconciles the turn from Amp's server state belongs here, before giving up.
   const giveUpOnIdle = async (sessionId: string): Promise<Error> => {
     await terminateSession(sessionId);
     return new Error(
@@ -731,21 +796,65 @@ export function createCliTransport(
     );
   };
 
-  const nextMessage = async (
+  /**
+   * The stream can stay silent after Amp's server finished the turn, e.g. when
+   * the CLI lost its connection during laptop sleep. Read the thread instead.
+   */
+  const reconcile = async (
+    session: CliSession,
+    request: AmpExecutionRequest,
+    promptText: string,
+    forwarded: number,
+  ): Promise<AmpStreamMessage[] | null> => {
+    const { threadId } = session;
+    if (!threadId) {
+      await terminateSession(request.sessionId);
+      throw new Error('Amp lost its connection before the thread started; send your message again.');
+    }
+    const outputLines = session.outputLines;
+    let messages: ExportedThreadMessage[];
+    try {
+      messages = normalizeExport(await exportThread(threadId, request.options.cwd)).messages;
+    } catch (error) {
+      console.error('[amp] could not read the thread of a silent turn; still waiting', error);
+      return null;
+    }
+    // Output that arrived meanwhile would shift the position match.
+    if (session.outputLines !== outputLines || request.signal.aborted) return null;
+    const missed = missedTurnMessages(messages, promptText, forwarded);
+    if (!missed) return null;
+    await terminateSession(request.sessionId);
+    return missed.map((message) => ({ ...message, session_id: threadId }));
+  };
+
+  const nextStep = async (
     session: CliSession,
     request: AmpExecutionRequest,
     openToolIds: ReadonlySet<string>,
-  ): Promise<QueuedMessage> => {
-    if (openToolIds.size > 0) return session.queue.shift(request.signal);
-    const idle = new AbortController();
-    const timer = setTimeout(() => idle.abort(), idleTimeoutMs);
-    try {
-      return await session.queue.shift(AbortSignal.any([request.signal, idle.signal]));
-    } catch (error) {
-      if (idle.signal.aborted && !request.signal.aborted) throw await giveUpOnIdle(request.sessionId);
-      throw error;
-    } finally {
-      clearTimeout(timer);
+    promptText: string,
+    forwarded: number,
+  ): Promise<TurnStep> => {
+    const idleStart = performance.now();
+    // Wall clock, so time the machine slept counts as silence.
+    let reconcileAt = Date.now() + reconcileSilenceMs;
+    for (;;) {
+      const idleLeft = openToolIds.size > 0
+        ? Number.POSITIVE_INFINITY
+        : idleTimeoutMs - (performance.now() - idleStart);
+      if (idleLeft <= 0) throw await giveUpOnIdle(request.sessionId);
+      const tick = new AbortController();
+      const timer = setTimeout(() => tick.abort(), Math.min(reconcileCheckMs, idleLeft));
+      try {
+        return { queued: await session.queue.shift(AbortSignal.any([request.signal, tick.signal])) };
+      } catch (error) {
+        if (!tick.signal.aborted || request.signal.aborted) throw error;
+      } finally {
+        clearTimeout(timer);
+      }
+      if (Date.now() < reconcileAt) continue;
+      const reconciled = await reconcile(session, request, promptText, forwarded);
+      if (reconciled) return { reconciled };
+      reconcileAt = Date.now() + reconcileSilenceMs;
     }
   };
 
@@ -776,14 +885,22 @@ export function createCliTransport(
       try {
         let promptEchoed = false;
         let lastEchoedSequence = 0;
+        // Top-level messages after the latest echo, matched by position on reconcile.
+        let forwarded = 0;
         const openToolIds = new Set<string>();
         for (;;) {
-          const queued = await nextMessage(session, request, openToolIds);
+          const step = await nextStep(session, request, openToolIds, promptText, forwarded);
+          if ('reconciled' in step) {
+            yield* step.reconciled;
+            return;
+          }
+          const { queued } = step;
           const { message } = queued;
           trackOpenTools(openToolIds, message);
           if (queued.promptSequence !== undefined && queued.promptSequence >= promptSequence) {
             promptEchoed = true;
             lastEchoedSequence = queued.promptSequence;
+            forwarded = 0;
           } else if (!promptEchoed) {
             if (message.type === 'system') yield message;
             continue;
@@ -797,6 +914,10 @@ export function createCliTransport(
             await terminateSession(request.sessionId);
             return;
           }
+          if (
+            queued.promptSequence === undefined && message.parent_tool_use_id == null &&
+            (message.type === 'assistant' || message.type === 'user')
+          ) forwarded++;
           yield message;
           if (isCurrentPrompt && isPromptComplete(message)) return;
         }

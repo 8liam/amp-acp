@@ -40,7 +40,9 @@ import {
 } from './amp-transport.js';
 import type { AcpClient } from './acp-client.js';
 import { convertAcpMcpServersToAmpConfig, type AmpMcpConfig } from './mcp-config.js';
+import { writeAmpSettingsOverride } from './amp-settings.js';
 import {
+  defaultAmpAcpStateDir,
   FileThreadMappingStore,
   isAcpSessionId,
   type AmpThreadMapping,
@@ -1178,6 +1180,13 @@ export class AmpAcpAgent {
 
       if (Object.keys(s.mcpConfig).length > 0) {
         options.mcpConfig = s.mcpConfig;
+      }
+
+      try {
+        const settingsFile = writeAmpSettingsOverride(defaultAmpAcpStateDir());
+        if (settingsFile) options.settingsFile = settingsFile;
+      } catch (e) {
+        console.error('[amp] failed to write the Amp settings override', e);
       }
     }
 

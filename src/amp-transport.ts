@@ -6,6 +6,7 @@ import { createInterface } from 'node:readline';
 import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { BLOCKING_AMP_TOOLS } from './config.js';
 
 const attachmentDirs = new Set<string>();
 let attachmentCleanupInstalled = false;
@@ -75,6 +76,8 @@ export interface AmpExecutionOptions {
   dangerouslyAllowAll?: boolean;
   mcpConfig?: AmpMcpConfig;
   continue?: boolean | string;
+  /** Amp settings file for `--settings-file`; it replaces the user's settings file. */
+  settingsFile?: string;
 }
 
 export interface AmpStreamMessage {
@@ -235,6 +238,7 @@ export function buildAmpSdkOptions(options: AmpExecutionOptions): AmpOptions {
     dangerouslyAllowAll: options.dangerouslyAllowAll,
     mcpConfig: options.mcpConfig,
     continue: options.continue,
+    settingsFile: options.settingsFile,
   };
 }
 
@@ -265,6 +269,7 @@ export function buildAmpCliArgs(options: AmpExecutionOptions): string[] {
   }
   if (options.dangerouslyAllowAll) args.push('--dangerously-allow-all');
   if (options.mcpConfig) args.push('--mcp-config', JSON.stringify(options.mcpConfig));
+  if (options.settingsFile) args.push('--settings-file', options.settingsFile);
 
   return args;
 }
@@ -401,6 +406,58 @@ function isPromptComplete(message: AmpStreamMessage): boolean {
     stopReason !== 'tool_use' &&
     stopReason !== 'pause_turn'
   );
+}
+
+const blockingTools: ReadonlySet<string> = new Set(BLOCKING_AMP_TOOLS);
+
+function isBlockingToolUse(part: unknown): part is { type: 'tool_use'; name: string; input?: unknown } {
+  return typeof part === 'object' && part !== null &&
+    'type' in part && part.type === 'tool_use' &&
+    'name' in part && typeof part.name === 'string' && blockingTools.has(part.name);
+}
+
+function choiceLabel(option: unknown): string {
+  if (typeof option === 'string') return option;
+  if (typeof option !== 'object' || option === null) return JSON.stringify(option);
+  const { label, title, value, description } = option as Record<string, unknown>;
+  const name = [label, title, value].find((field) => typeof field === 'string');
+  if (typeof name !== 'string') return JSON.stringify(option);
+  return typeof description === 'string' && description ? `${name}: ${description}` : name;
+}
+
+/** Text that asks the ACP user the question Amp could not ask in execute mode. */
+function renderUserChoice(input: unknown): string {
+  const fields = typeof input === 'object' && input !== null ? input as Record<string, unknown> : {};
+  const question = [fields.question, fields.prompt, fields.title].find((field) => typeof field === 'string');
+  const options = [fields.options, fields.choices].find(Array.isArray);
+  if (typeof question !== 'string' || !options) {
+    return `Amp asked for a choice:\n\n${JSON.stringify(input, null, 2)}\n\nReply with your answer to continue.`;
+  }
+  const lines = options.map((option, index) => `${index + 1}. ${choiceLabel(option)}`);
+  return `${question}\n\n${lines.join('\n')}\n\nReply with your choice to continue.`;
+}
+
+/**
+ * Amp's interactive tools wait forever in execute mode. Turn such a call into
+ * a finished assistant message that asks the question as text.
+ */
+function asUserChoiceTurn(message: AmpStreamMessage): AmpStreamMessage | null {
+  const content = message.message?.content;
+  if (
+    message.type !== 'assistant' || message.parent_tool_use_id != null ||
+    message.message?.stop_reason !== 'tool_use' || !Array.isArray(content) ||
+    !content.some(isBlockingToolUse)
+  ) return null;
+  return {
+    ...message,
+    message: {
+      ...message.message,
+      content: content.map((part) => isBlockingToolUse(part)
+        ? { type: 'text', text: renderUserChoice(part.input) }
+        : part),
+      stop_reason: 'end_turn',
+    },
+  };
 }
 
 async function* runOneShot(
@@ -613,8 +670,17 @@ export function createCliTransport(
             if (message.type === 'system') yield message;
             continue;
           }
+          const isCurrentPrompt = lastEchoedSequence === session.nextPromptSequence;
+          const choiceTurn = isCurrentPrompt ? asUserChoiceTurn(message) : null;
+          if (choiceTurn) {
+            // The CLI stays blocked on the tool, so stop it; the next prompt
+            // continues the thread with the user's answer.
+            yield choiceTurn;
+            await terminateSession(request.sessionId);
+            return;
+          }
           yield message;
-          if (promptEchoed && lastEchoedSequence === session.nextPromptSequence && isPromptComplete(message)) return;
+          if (isCurrentPrompt && isPromptComplete(message)) return;
         }
       } catch (error) {
         if (request.signal.aborted) {

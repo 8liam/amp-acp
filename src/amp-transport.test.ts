@@ -98,6 +98,23 @@ function handleLine(line) {
     })), 5);
     return;
   }
+  if (prompt === 'ask choice') {
+    console.log(JSON.stringify({
+      type: 'assistant',
+      parent_tool_use_id: null,
+      message: {
+        content: [
+          { type: 'text', text: 'Need a decision.' },
+          { type: 'tool_use', id: 'toolu_ask', name: 'ask_user_choice', input: {
+            question: 'Which database?',
+            options: [{ label: 'Postgres', description: 'relational' }, 'SQLite'],
+          } },
+        ],
+        stop_reason: 'tool_use',
+      },
+    }));
+    return;
+  }
   if (prompt === 'pause') {
     console.log(JSON.stringify({
       type: 'assistant',
@@ -714,6 +731,27 @@ console.log(JSON.stringify({ type: 'result', is_error: false, result: text }));
       result: { prompt: 'recovered' },
     });
   });
+});
+
+describe('Amp CLI hang guards', () => {
+  it('ends the turn with the question as text when Amp calls ask_user_choice', async () => {
+    const transport = fixtureTransport(false);
+    const messages = await collect(transport.execute({
+      sessionId: 'session-ask',
+      prompt: 'ask choice',
+      options: { ...baseOptions, cwd: fixtureDir },
+      signal: new AbortController().signal,
+    }));
+    const init = messages[0] as AmpStreamMessage & { process_id: number };
+    const last = messages.at(-1);
+    expect(last).toMatchObject({ type: 'assistant', message: { stop_reason: 'end_turn' } });
+    const content = last?.message?.content as { type: string; text?: string }[];
+    expect(content.map((part) => part.type)).toEqual(['text', 'text']);
+    expect(content[1].text).toContain('Which database?');
+    expect(content[1].text).toContain('1. Postgres: relational');
+    expect(content[1].text).toContain('2. SQLite');
+    expect(() => process.kill(init.process_id, 0)).toThrow();
+  }, 3000);
 });
 
 describe('isCompiledBinary', () => {

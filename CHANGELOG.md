@@ -1,9 +1,19 @@
 # Changelog
 
-## Unreleased
+## 0.14.0 - 2026-12-18
+
+Fork release from 8liam/amp-acp: binary archives on GitHub Releases, no npm.
 
 ### Fixed
 
+- Turns no longer hang on Amp's `ask_user_choice` tool, which waits forever in execute mode. amp-acp disables it through a merged copy of the user's Amp settings. If the tool still runs, the question is shown as text, the turn ends, and the next prompt answers it.
+- A turn whose stream goes silent (for example after the machine sleeps) is checked against the thread on Amp's server after 90 seconds. If Amp finished it, the missed messages are sent once and the turn ends. If Amp never received the prompt, the turn fails and asks the user to send again.
+- A turn with no CLI output for 10 minutes, and no tool running, ends with an error and stops the CLI. The timer restarts when the machine wakes from sleep.
+- The Amp error that precedes a CLI exit, such as the 1 MiB input limit, is shown instead of `Amp CLI process exited with code 1`.
+- Stopping a session sends SIGTERM to the whole Amp process tree, then SIGKILL after 3 seconds (`taskkill /T /F` on Windows). amp-acp waits for its CLIs to stop before exiting on SIGTERM or SIGINT.
+- Tool calls still running when a turn errors or is cancelled are marked failed.
+- The Amp CLI runs with `--no-ide`.
+- Only the last 64 KB of Amp CLI stderr is kept.
 - Apply the selected reasoning effort. amp-acp sent it as `--features effort:<value>`, which Amp ignores; it now passes `--effort <value>` with `--model` when Amp creates the thread.
 - Stop sending `--model` on continued turns. Amp rejects it on `threads continue` with "The --model flag is not enabled for your account". With a model selected, this broke each Orb turn after the first, and local turns that start a new CLI process, such as after `session/load` or a permission change.
 - Reject **Model** and **Reasoning Effort** changes while the first prompt is still creating the thread. Only changes after Amp reported the thread ID were rejected, so a change made during that window was accepted while the running turn kept the previous selection, leaving the session state and its saved mapping permanently out of step with the thread.

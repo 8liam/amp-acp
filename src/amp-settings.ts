@@ -24,6 +24,10 @@ export function userAmpSettingsPath(env: NodeJS.ProcessEnv = process.env): strin
  * an override built from nothing would drop the user's MCP servers and
  * permissions. Synchronous so a prompt reaches the transport in the same tick
  * it arrives.
+ *
+ * Every CLI shares this one copy and it is rebuilt from the user's file each
+ * time. Execute mode asks nothing interactively, so Amp has no reason to save
+ * settings into it; anything it did save would be lost on the next rebuild.
  */
 export function writeAmpSettingsOverride(
   stateDir: string,

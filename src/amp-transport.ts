@@ -6,7 +6,13 @@ import { createInterface } from 'node:readline';
 import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { AMP_EXIT_STDIO_GRACE_MS, AMP_IDLE_TIMEOUT_MS, AMP_KILL_GRACE_MS, BLOCKING_AMP_TOOLS } from './config.js';
+import {
+  AMP_EXIT_STDIO_GRACE_MS,
+  AMP_IDLE_TIMEOUT_MS,
+  AMP_KILL_GRACE_MS,
+  AMP_STDERR_MAX_BYTES,
+  BLOCKING_AMP_TOOLS,
+} from './config.js';
 
 const attachmentDirs = new Set<string>();
 let attachmentCleanupInstalled = false;
@@ -29,6 +35,24 @@ function installAttachmentCleanup(): void {
       cleanupAttachmentDirs();
       process.exit(code);
     });
+  }
+}
+
+/** Appends stderr output, dropping the oldest bytes beyond the cap. */
+function appendStderr(buffers: Buffer[], chunk: Buffer): void {
+  buffers.push(chunk);
+  let total = buffers.reduce((sum, buffer) => sum + buffer.length, 0);
+  while (total > AMP_STDERR_MAX_BYTES) {
+    const first = buffers[0];
+    if (!first) break;
+    const excess = total - AMP_STDERR_MAX_BYTES;
+    if (first.length <= excess) {
+      buffers.shift();
+      total -= first.length;
+    } else {
+      buffers[0] = first.subarray(excess);
+      total -= excess;
+    }
   }
 }
 
@@ -162,7 +186,7 @@ export async function setAmpThreadArchived(
     stdio: ['ignore', 'ignore', 'pipe'],
   });
   const stderr: Buffer[] = [];
-  child.stderr.on('data', (chunk: Buffer) => stderr.push(chunk));
+  child.stderr.on('data', (chunk: Buffer) => appendStderr(stderr, chunk));
 
   const { code, processSignal } = await new Promise<{
     code: number | null;
@@ -544,7 +568,7 @@ async function* runOneShot(
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     const stderr: Buffer[] = [];
-    child.stderr.on('data', (chunk: Buffer) => stderr.push(chunk));
+    child.stderr.on('data', (chunk: Buffer) => appendStderr(stderr, chunk));
     closeStdioAfterExit(child);
 
     const completion = new Promise<{ code: number | null; processSignal: NodeJS.Signals | null }>((resolve, reject) => {
@@ -634,7 +658,7 @@ export function createCliTransport(
       session.queue.fail(error);
       if (sessions.get(sessionId) === session) closeSession(sessionId);
     };
-    child.stderr.on('data', (chunk: Buffer) => session.stderr.push(chunk));
+    child.stderr.on('data', (chunk: Buffer) => appendStderr(session.stderr, chunk));
     child.stdin.on('error', failSession);
     closeStdioAfterExit(child);
 

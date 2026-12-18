@@ -44,6 +44,10 @@ createInterface({ input: process.stdin }).on('line', (line) => {
 function handleLine(line) {
   const input = JSON.parse(line);
   const prompt = input.message.content.map((part) => part.text).join('');
+  if (prompt === 'loud fail') {
+    process.stderr.write('x'.repeat(200000) + ' TAIL-MARKER', () => process.exit(2));
+    return;
+  }
   if (prompt === 'fail') {
     console.error('fixture failure');
     process.exit(2);
@@ -878,6 +882,18 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       signal: new AbortController().signal,
     }))).rejects.toThrow('Amp CLI process exited with code 1: Execute mode input is too large to send safely');
   }, 3000);
+
+  it('keeps only the end of a large stderr in the exit error', async () => {
+    const transport = fixtureTransport(false);
+    const error = await collect(transport.execute({
+      sessionId: 'session-loud',
+      prompt: 'loud fail',
+      options: { ...baseOptions, cwd: fixtureDir },
+      signal: new AbortController().signal,
+    })).then(() => null, (failure: Error) => failure);
+    expect(error?.message).toEndWith('TAIL-MARKER');
+    expect(error?.message.length).toBeLessThan(64 * 1024 + 100);
+  });
 
   it('keeps waiting while a tool runs without output', async () => {
     const transport = fixtureTransport(false, { idleTimeoutMs: 100 });

@@ -6,7 +6,7 @@ import { createInterface } from 'node:readline';
 import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { AMP_IDLE_TIMEOUT_MS, BLOCKING_AMP_TOOLS } from './config.js';
+import { AMP_EXIT_STDIO_GRACE_MS, AMP_IDLE_TIMEOUT_MS, AMP_KILL_GRACE_MS, BLOCKING_AMP_TOOLS } from './config.js';
 
 const attachmentDirs = new Set<string>();
 let attachmentCleanupInstalled = false;
@@ -484,10 +484,36 @@ function asUserChoiceTurn(message: AmpStreamMessage): AmpStreamMessage | null {
   };
 }
 
+/** SIGTERM, then SIGKILL if the process is still running after the grace period. */
+function killChild(child: ChildProcessWithoutNullStreams, graceMs: number): void {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  if (process.platform === 'win32') {
+    child.kill('SIGKILL');
+    return;
+  }
+  const timer = setTimeout(() => child.kill('SIGKILL'), graceMs);
+  child.once('exit', () => clearTimeout(timer));
+  child.kill('SIGTERM');
+}
+
+/**
+ * A grandchild that inherited stdout keeps the pipe open after Amp exits, so
+ * `close` never fires. Close stdio ourselves once output had time to drain.
+ */
+function closeStdioAfterExit(child: ChildProcessWithoutNullStreams): void {
+  child.once('exit', () => {
+    setTimeout(() => {
+      child.stdout.destroy();
+      child.stderr.destroy();
+    }, AMP_EXIT_STDIO_GRACE_MS).unref();
+  });
+}
+
 async function* runOneShot(
   command: string,
   commandArgs: string[],
   request: AmpExecutionRequest,
+  killGraceMs: number,
 ): AsyncIterable<AmpStreamMessage> {
   const { prompt, content, options, signal } = request;
   signal.throwIfAborted();
@@ -517,12 +543,13 @@ async function* runOneShot(
     });
     const stderr: Buffer[] = [];
     child.stderr.on('data', (chunk: Buffer) => stderr.push(chunk));
+    closeStdioAfterExit(child);
 
     const completion = new Promise<{ code: number | null; processSignal: NodeJS.Signals | null }>((resolve, reject) => {
       child.once('error', reject);
       child.once('close', (code, processSignal) => resolve({ code, processSignal }));
     });
-    const abort = () => child.kill(process.platform === 'win32' ? 'SIGKILL' : 'SIGTERM');
+    const abort = () => killChild(child, killGraceMs);
     signal.addEventListener('abort', abort, { once: true });
 
     child.stdin.on('error', () => {});
@@ -550,7 +577,7 @@ async function* runOneShot(
       }
     } finally {
       signal.removeEventListener('abort', abort);
-      if (!child.killed && child.exitCode === null) child.kill();
+      if (!child.killed && child.exitCode === null) killChild(child, killGraceMs);
     }
   } finally {
     if (attachmentDir) {
@@ -562,13 +589,14 @@ async function* runOneShot(
 
 export interface CliTransportTuning {
   idleTimeoutMs?: number;
+  killGraceMs?: number;
 }
 
 export function createCliTransport(
   command = process.env.AMP_CLI_PATH ?? 'amp',
   commandArgs: string[] = [],
   preserveCancelledProcess = process.env.AMP_ACP_CANCEL_MODE === 'steer',
-  { idleTimeoutMs = AMP_IDLE_TIMEOUT_MS }: CliTransportTuning = {},
+  { idleTimeoutMs = AMP_IDLE_TIMEOUT_MS, killGraceMs = AMP_KILL_GRACE_MS }: CliTransportTuning = {},
 ): AmpTransport {
   const sessions = new Map<string, CliSession>();
 
@@ -578,7 +606,7 @@ export function createCliTransport(
     sessions.delete(sessionId);
     if (session.child.exitCode !== null || session.child.signalCode !== null) return Promise.resolve();
     const closed = new Promise<void>((resolve) => session.child.once('close', () => resolve()));
-    session.child.kill(process.platform === 'win32' ? 'SIGKILL' : 'SIGTERM');
+    killChild(session.child, killGraceMs);
     return closed;
   };
 
@@ -606,6 +634,7 @@ export function createCliTransport(
     };
     child.stderr.on('data', (chunk: Buffer) => session.stderr.push(chunk));
     child.stdin.on('error', failSession);
+    closeStdioAfterExit(child);
 
     void (async () => {
       try {
@@ -699,7 +728,7 @@ export function createCliTransport(
     supportsSteering: preserveCancelledProcess,
     async *execute(request) {
       if (request.options.executor === 'orb') {
-        yield* runOneShot(command, commandArgs, request);
+        yield* runOneShot(command, commandArgs, request, killGraceMs);
         return;
       }
 

@@ -763,6 +763,74 @@ console.log(JSON.stringify({ type: 'result', is_error: false, result: text }));
 });
 
 describe('Amp CLI hang guards', () => {
+  const strayPids: number[] = [];
+  let stubbornPath: string;
+  let orphanPath: string;
+
+  beforeAll(async () => {
+    stubbornPath = path.join(fixtureDir, 'stubborn-amp.mjs');
+    await writeFile(stubbornPath, `
+import { createInterface } from 'node:readline';
+process.on('SIGTERM', () => {});
+createInterface({ input: process.stdin }).on('line', (line) => {
+  const input = JSON.parse(line);
+  console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id: 'T-cli-test', process_id: process.pid }));
+  console.log(JSON.stringify({ type: 'user', message: { content: input.message.content } }));
+});
+`);
+    orphanPath = path.join(fixtureDir, 'orphan-amp.mjs');
+    await writeFile(orphanPath, `
+import { createInterface } from 'node:readline';
+import { spawn } from 'node:child_process';
+createInterface({ input: process.stdin }).on('line', (line) => {
+  const input = JSON.parse(line);
+  const grandchild = spawn('sleep', ['30'], { stdio: ['ignore', 'inherit', 'inherit'], detached: true });
+  grandchild.unref();
+  console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id: 'T-cli-test', process_id: grandchild.pid }));
+  console.log(JSON.stringify({ type: 'user', message: { content: input.message.content } }));
+  setTimeout(() => process.exit(1), 20);
+});
+`);
+  });
+
+  afterAll(() => {
+    for (const pid of strayPids) {
+      try { process.kill(pid, 'SIGKILL'); } catch { /* already gone */ }
+    }
+  });
+
+  it('escalates to SIGKILL when the CLI ignores SIGTERM on cancel', async () => {
+    const transport = createCliTransport(process.execPath, [stubbornPath], false, { killGraceMs: 100 });
+    transports.push(transport);
+    const controller = new AbortController();
+    const iterator = transport.execute({
+      sessionId: 'session-stubborn',
+      prompt: 'hello',
+      options: { ...baseOptions, cwd: fixtureDir },
+      signal: controller.signal,
+    })[Symbol.asyncIterator]();
+    const init = (await iterator.next()).value as AmpStreamMessage & { process_id: number };
+    strayPids.push(init.process_id);
+    await iterator.next();
+    controller.abort();
+    await expect(iterator.next()).rejects.toThrow('Amp CLI prompt was cancelled');
+    expect(() => process.kill(init.process_id, 0)).toThrow();
+  }, 3000);
+
+  it('fails the turn when the CLI exits while a grandchild holds its stdout', async () => {
+    const transport = createCliTransport(process.execPath, [orphanPath], false);
+    transports.push(transport);
+    const iterator = transport.execute({
+      sessionId: 'session-orphan',
+      prompt: 'hello',
+      options: { ...baseOptions, cwd: fixtureDir },
+      signal: new AbortController().signal,
+    })[Symbol.asyncIterator]();
+    const init = (await iterator.next()).value as AmpStreamMessage & { process_id: number };
+    strayPids.push(init.process_id);
+    await expect(collect({ [Symbol.asyncIterator]: () => iterator })).rejects.toThrow('Amp CLI process exited with code 1');
+  }, 3000);
+
   it('ends the turn with the question as text when Amp calls ask_user_choice', async () => {
     const transport = fixtureTransport(false);
     const messages = await collect(transport.execute({

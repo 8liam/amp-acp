@@ -26,7 +26,7 @@ jobs:
             os: ubuntu-latest
             artifact: amp-acp-darwin-x64
           - target: bun-darwin-arm64
-            os: macos-latest
+            os: ubuntu-latest
             artifact: amp-acp-darwin-arm64
           - target: bun-windows-x64
             os: ubuntu-latest

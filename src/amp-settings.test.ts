@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
-import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { userAmpSettingsPath, writeAmpSettingsOverride } from './amp-settings.js';
@@ -37,9 +37,19 @@ describe('Amp settings override', () => {
     expect(await readFile(source, 'utf8')).toBe(original);
   });
 
-  it('writes only the disabled tool when the user has no settings file', async () => {
-    const target = writeAmpSettingsOverride(dir, { XDG_CONFIG_HOME: path.join(dir, 'missing') });
-    expect(JSON.parse(await readFile(target ?? '', 'utf8'))).toEqual({ 'amp.tools.disable': ['ask_user_choice'] });
+  it('keeps the user file in charge when it cannot be found', () => {
+    expect(writeAmpSettingsOverride(dir, { XDG_CONFIG_HOME: path.join(dir, 'missing') })).toBeUndefined();
+    expect(writeAmpSettingsOverride(dir, { AMP_SETTINGS_FILE: path.join(dir, 'missing.json') })).toBeUndefined();
+  });
+
+  it('reads settings.jsonc only when settings.json is missing, as Amp does', async () => {
+    const ampDir = path.join(dir, 'amp');
+    await mkdir(ampDir);
+    await writeFile(path.join(ampDir, 'settings.jsonc'), '{ // comment\n"a": 1 }');
+    expect(userAmpSettingsPath({ XDG_CONFIG_HOME: dir })).toBe(path.join(ampDir, 'settings.jsonc'));
+    expect(writeAmpSettingsOverride(path.join(dir, 'state'), { XDG_CONFIG_HOME: dir })).toBeUndefined();
+    await writeFile(path.join(ampDir, 'settings.json'), '{}');
+    expect(userAmpSettingsPath({ XDG_CONFIG_HOME: dir })).toBe(path.join(ampDir, 'settings.json'));
   });
 
   it('keeps the user file in charge when it cannot be parsed', async () => {

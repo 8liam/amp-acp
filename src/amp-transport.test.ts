@@ -100,6 +100,11 @@ function handleLine(line) {
     }) + '\\n', () => process.exit(1));
     return;
   }
+  if (prompt === 'stale error then exit') {
+    console.log(JSON.stringify({ type: 'result', subtype: 'error_during_execution', is_error: true, error: 'STALE-ERROR' }));
+    process.stdout.write(JSON.stringify({ type: 'user', message: { content: input.message.content } }) + '\\n', () => process.exit(1));
+    return;
+  }
   console.log(JSON.stringify({ type: 'user', message: { content: input.message.content } }));
   if (prompt === 'malformed') {
     process.stdout.write('not-json\\n');
@@ -890,6 +895,17 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       options: { ...baseOptions, cwd: fixtureDir },
       signal: new AbortController().signal,
     }))).rejects.toThrow('Amp CLI process exited with code 1: Execute mode input is too large to send safely');
+  }, 3000);
+
+  it('drops an Amp error from before the prompt echo once the echo arrives', async () => {
+    const transport = fixtureTransport(false);
+    const error = await collect(transport.execute({
+      sessionId: 'session-stale-error',
+      prompt: 'stale error then exit',
+      options: { ...baseOptions, cwd: fixtureDir },
+      signal: new AbortController().signal,
+    })).then(() => null, (failure: Error) => failure);
+    expect(error?.message).toBe('Amp CLI process exited with code 1');
   }, 3000);
 
   it('keeps only the end of a large stderr in the exit error', async () => {

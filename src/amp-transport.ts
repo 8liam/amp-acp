@@ -747,6 +747,8 @@ export function createCliTransport(
             const pendingIndex = session.pendingPromptEchoes.findIndex(
               (pending) => isPromptEcho(message, pending.prompt),
             );
+            // An error before the echo belongs to an earlier prompt, not this one.
+            if (pendingIndex !== -1) session.preEchoError = undefined;
             const promptSequence = pendingIndex === -1
               ? undefined
               : session.pendingPromptEchoes.splice(0, pendingIndex + 1).at(-1)?.sequence;
@@ -776,6 +778,7 @@ export function createCliTransport(
     steer: boolean,
   ): Promise<number> => {
     const sequence = ++session.nextPromptSequence;
+    session.preEchoError = undefined;
     session.pendingPromptEchoes.push({ prompt: promptText, sequence });
     try {
       await new Promise<void>((resolve, reject) => {

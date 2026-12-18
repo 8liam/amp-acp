@@ -193,6 +193,50 @@ describe('prompt usage, stop reason, and notices', () => {
     }
   });
 
+  it.each(['error', 'cancel'] as const)('marks tool calls still running at a turn %s as failed', async (ending) => {
+    const started = Promise.withResolvers<void>();
+    const transport: AmpTransport = {
+      name: 'cli',
+      async *execute({ signal }) {
+        yield { type: 'system', subtype: 'init', session_id: threadId };
+        yield {
+          type: 'assistant',
+          parent_tool_use_id: null,
+          message: { content: [{ type: 'tool_use', id: 'toolu_open', name: 'Bash', input: { cmd: 'ls' } }], stop_reason: 'tool_use' },
+        };
+        started.resolve();
+        if (ending === 'error') throw new Error('Amp CLI process exited with code 1');
+        await new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }));
+        throw Object.assign(new Error('Amp CLI prompt was cancelled'), { name: 'AbortError' });
+      },
+    };
+    const updates: SessionNotification[] = [];
+    const agent = new AmpAcpAgent({
+      sessionUpdate: async (notification: SessionNotification) => { updates.push(notification); },
+      notify: async () => {},
+    } as unknown as AcpClient, transport, {
+      threadStore: { load: async () => null, save: async () => {} },
+      discoverPluginModes: () => [],
+      discoverModels: () => [],
+    });
+    const session = await agent.newSession({ cwd: '/tmp', mcpServers: [] });
+    const prompt = agent.prompt({ sessionId: session.sessionId, prompt: [{ type: 'text', text: 'run a tool' }] });
+    try {
+      await started.promise;
+      if (ending === 'cancel') {
+        await agent.cancel({ sessionId: session.sessionId });
+        expect(await prompt).toEqual({ stopReason: 'cancelled' });
+      } else {
+        await expect(prompt).rejects.toThrow();
+      }
+      expect(updateKinds(updates, 'tool_call_update')).toEqual([
+        expect.objectContaining({ toolCallId: 'toolu_open', status: 'failed' }),
+      ]);
+    } finally {
+      agent.close();
+    }
+  });
+
   it('preserves authentication errors in execution results', async () => {
     await expect(runPrompt([
       { type: 'system', subtype: 'init', session_id: threadId, mcp_servers: [] },

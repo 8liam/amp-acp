@@ -59,7 +59,7 @@ import {
   permissionDenialNames,
   stopReasonFromAssistant,
 } from './turn-events.js';
-import { createAcpConversionState, toAcpNotifications, type AcpConversionState } from './to-acp.js';
+import { createAcpConversionState, failOpenToolCalls, toAcpNotifications, type AcpConversionState } from './to-acp.js';
 import { exportThreadDetails, exportThreadHistory, historyToNotifications, type ThreadHistoryExporter } from './thread-history.js';
 import {
   ampThreadIdFromSessionId,
@@ -1271,11 +1271,14 @@ export class AmpAcpAgent {
       }
 
       const usage = turnUsage.toAcp();
+      if (turn.cancelled) await this.failOpenToolCalls(params.sessionId, s, transport);
       return { stopReason: turn.cancelled ? 'cancelled' : stopReason, ...(usage ? { usage } : {}) };
     } catch (err) {
       if (turn.cancelled || (err !== executionError && err instanceof Error && (err.name === 'AbortError' || err.message.includes('aborted')))) {
+        await this.failOpenToolCalls(params.sessionId, s, transport);
         return { stopReason: 'cancelled' };
       }
+      await this.failOpenToolCalls(params.sessionId, s);
       if (err instanceof Error && isAuthError(err.message)) {
         console.error('[amp] Auth error, requesting authentication:', err.message);
         throw RequestError.authRequired();
@@ -1290,6 +1293,21 @@ export class AmpAcpAgent {
     } finally {
       s.updatedAt = new Date().toISOString();
       await this.publishSessionInfo(params.sessionId, s);
+    }
+  }
+
+  /**
+   * A turn that errors or is cancelled leaves its running tool calls without
+   * results. A steering cancel keeps the Amp process, whose tools still finish.
+   */
+  private async failOpenToolCalls(sessionId: string, s: SessionState, cancelledOn?: AmpTransport): Promise<void> {
+    if (cancelledOn?.supportsSteering && s.steerNextPrompt) return;
+    for (const notification of failOpenToolCalls(sessionId, s.acpState)) {
+      try {
+        await this.client.sessionUpdate(notification);
+      } catch (e) {
+        console.error('[acp] sessionUpdate failed', e);
+      }
     }
   }
 

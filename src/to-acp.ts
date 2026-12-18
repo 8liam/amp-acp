@@ -58,12 +58,24 @@ export interface AcpConversionState {
   todoToolCallIds: Set<string>;
   /** Tool-call IDs of direct MCP calls, whose results carry a JSON-encoded content array. */
   mcpToolCallIds: Set<string>;
+  /** Tool-call IDs shown as running that have no result yet. */
+  openToolCallIds: Set<string>;
   /** Signature of the last emitted plan, used to suppress identical updates. */
   lastPlanSignature?: string;
 }
 
 export function createAcpConversionState(): AcpConversionState {
-  return { todoToolCallIds: new Set(), mcpToolCallIds: new Set() };
+  return { todoToolCallIds: new Set(), mcpToolCallIds: new Set(), openToolCallIds: new Set() };
+}
+
+/** Marks tool calls that will never get a result, after a turn errors or is cancelled, as failed. */
+export function failOpenToolCalls(sessionId: string, state: AcpConversionState): SessionNotification[] {
+  const ids = [...state.openToolCallIds];
+  state.openToolCallIds.clear();
+  return ids.map((toolCallId) => ({
+    sessionId,
+    update: { sessionUpdate: 'tool_call_update', toolCallId, status: 'failed' },
+  }));
 }
 
 export function toAcpNotifications(
@@ -131,6 +143,7 @@ export function toAcpNotifications(
             const metadata = toolCallMetadata(chunk.name, chunk.input);
             const mcp = parseMcpToolName(chunk.name);
             if (mcp) state?.mcpToolCallIds.add(chunk.id);
+            state?.openToolCallIds.add(chunk.id);
             update = {
               toolCallId: chunk.id,
               sessionUpdate: 'tool_call' as const,
@@ -147,6 +160,7 @@ export function toAcpNotifications(
         }
         break;
       case 'tool_result':
+        state?.openToolCallIds.delete(chunk.tool_use_id);
         if (!chunk.is_error && state?.todoToolCallIds.delete(chunk.tool_use_id)) {
           update = null;
         } else {

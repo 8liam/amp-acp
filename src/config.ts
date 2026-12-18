@@ -25,6 +25,9 @@ export const AMP_RECONCILE_EXPORT_TIMEOUT_MS = 30 * 1000;
 /** Time between SIGTERM and SIGKILL when stopping an Amp CLI process. */
 export const AMP_KILL_GRACE_MS = 3000;
 
+/** On SIGTERM, exit after this long even if an Amp CLI has not stopped. Ohm SIGKILLs amp-acp at 5s. */
+export const AMP_SHUTDOWN_TIMEOUT_MS = AMP_KILL_GRACE_MS + 1000;
+
 /** After the CLI exits, wait this long for its stdio to drain before closing it ourselves. */
 export const AMP_EXIT_STDIO_GRACE_MS = 250;
 

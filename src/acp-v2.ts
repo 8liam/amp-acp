@@ -125,6 +125,10 @@ export class AcpV2Adapter {
     return this.app.connect(stream);
   }
 
+  close(): Promise<void> {
+    return this.inner.close();
+  }
+
   private async initialize(request: v2.InitializeRequest): Promise<v2.InitializeResponse> {
     const response: InitializeResponse = await this.inner.initialize({
       protocolVersion: 1,

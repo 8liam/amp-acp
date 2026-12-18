@@ -1317,8 +1317,8 @@ export class AmpAcpAgent {
     this.cancelSessionTurns(s, true);
   }
 
-  close(): void {
-    this.transport.closeAll?.();
+  close(): Promise<void> {
+    return this.transport.closeAll?.() ?? Promise.resolve();
   }
 
   /**

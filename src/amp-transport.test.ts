@@ -854,6 +854,22 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     expect(() => process.kill(init.process_id, 0)).toThrow();
   }, 3000);
 
+  it('waits in closeAll until a CLI that ignores SIGTERM is gone', async () => {
+    const transport = createCliTransport(process.execPath, [stubbornPath], false, { killGraceMs: 100 });
+    transports.push(transport);
+    const iterator = transport.execute({
+      sessionId: 'session-close-all',
+      prompt: 'hello',
+      options: { ...baseOptions, cwd: fixtureDir },
+      signal: new AbortController().signal,
+    })[Symbol.asyncIterator]();
+    const init = (await iterator.next()).value as AmpStreamMessage & { process_id: number };
+    strayPids.push(init.process_id);
+    await iterator.next();
+    await transport.closeAll?.();
+    expect(() => process.kill(init.process_id, 0)).toThrow();
+  }, 3000);
+
   it('stops Amp\'s child processes with it, by SIGKILL if they ignore SIGTERM', async () => {
     const transport = createCliTransport(process.execPath, [treePath], false, { killGraceMs: 100 });
     transports.push(transport);

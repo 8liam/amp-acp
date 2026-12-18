@@ -156,7 +156,8 @@ export interface AmpTransport {
   readonly supportsSteering?: boolean;
   execute(request: AmpExecutionRequest): AsyncIterable<AmpStreamMessage>;
   closeSession?(sessionId: string): void;
-  closeAll?(): void;
+  /** Resolves once every Amp CLI has stopped, SIGKILL fallback included. */
+  closeAll?(): Promise<void>;
 }
 
 export interface AmpThreadLifecycleOptions {
@@ -246,7 +247,7 @@ const sdkTransport: AmpTransport = {
         try {
           yield* cli.execute(request);
         } finally {
-          cli.closeAll?.();
+          void cli.closeAll?.();
         }
       })();
     }
@@ -987,8 +988,8 @@ export function createCliTransport(
       }
     },
     closeSession,
-    closeAll() {
-      for (const sessionId of [...sessions.keys()]) closeSession(sessionId);
+    async closeAll() {
+      await Promise.all([...sessions.keys()].map(terminateSession));
     },
   };
 

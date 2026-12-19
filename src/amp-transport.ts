@@ -1,7 +1,7 @@
 import { execute, type AmpOptions } from '@ampcode/sdk';
 import { rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import os from 'node:os';
@@ -50,7 +50,7 @@ function installAttachmentCleanup(): void {
 }
 
 /** Appends stderr output, dropping the oldest bytes beyond the cap. */
-function appendStderr(buffers: Buffer[], chunk: Buffer): void {
+export function appendStderr(buffers: Buffer[], chunk: Buffer): void {
   buffers.push(chunk);
   let total = buffers.reduce((sum, buffer) => sum + buffer.length, 0);
   while (total > AMP_STDERR_MAX_BYTES) {
@@ -592,7 +592,7 @@ function signalGroup(pid: number, signal: NodeJS.Signals | 0): boolean {
  * SIGTERM Amp's process group, then SIGKILL whatever of it is still running
  * after the grace period. Resolves once the group is gone or was SIGKILLed.
  */
-function killChild(child: ChildProcessWithoutNullStreams, graceMs: number): Promise<void> {
+export function killChild(child: ChildProcess, graceMs: number): Promise<void> {
   const { pid } = child;
   if (pid === undefined) return Promise.resolve();
   if (process.platform === 'win32') {

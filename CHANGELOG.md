@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Send an ACP `compaction_update` with status `completed` after Amp compacts a thread, to clients that advertise `session.compaction`. Clients can then send their instructions again. Amp's stream does not report compaction, so a sharp fall in cached tokens makes amp-acp read `compactionCount` from `amp threads context`. Only those turns wait for the check, up to 5 seconds, and a failed check does not affect the turn.
+
 ## 0.14.0 - 2026-12-18
 
 Fork release from 8liam/amp-acp: binary archives on GitHub Releases, no npm.

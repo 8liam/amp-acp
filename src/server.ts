@@ -51,6 +51,8 @@ import {
 import { discoverPluginModes as discoverPluginModesFromDir, type PluginAgentMode } from './plugin-modes.js';
 import { discoverModels as discoverModelsFromCli, type AmpModel as DiscoveredAmpModel } from './agent-models.js';
 import { TurnUsage } from './turn-usage.js';
+import { CompactionTracker, readCompactionCount, type CompactionCounter } from './compaction.js';
+import { AMP_COMPACTION_CHECK_TIMEOUT_MS } from './config.js';
 import {
   contextWindowSize,
   isMcpProblemStatus,
@@ -453,6 +455,7 @@ interface SessionState {
   /** Set by session/delete so a finishing turn cannot recreate the record. */
   deleted?: boolean;
   acpState: AcpConversionState;
+  compactions: CompactionTracker;
 }
 
 interface InitializeResponseWithAgentInfo extends InitializeResponse {
@@ -483,6 +486,9 @@ interface AmpAcpAgentOptions {
   discoverModels?: (cwd: string) => DiscoveredAmpModel[];
   /** Override Amp account thread listing; tests pass a stub to isolate from the Amp CLI. */
   listAmpThreads?: () => Promise<AmpAccountThread[]>;
+  /** Override reading a thread's compaction count; tests pass a stub to isolate from the Amp CLI. */
+  countCompactions?: CompactionCounter;
+  compactionCheckTimeoutMs?: number;
 }
 
 export class AmpAcpAgent {
@@ -499,6 +505,11 @@ export class AmpAcpAgent {
   private discoverPluginModes: (cwd: string) => PluginAgentMode[];
   private discoverModels: (cwd: string) => DiscoveredAmpModel[];
   private listAmpThreads: () => Promise<AmpAccountThread[]>;
+  private countCompactions: CompactionCounter;
+  private compactionCheckTimeoutMs: number;
+  private readonly shutdown = new AbortController();
+  /** Compaction reads whose CLI may still run; shutdown waits for them. */
+  private readonly compactionReads = new Set<Promise<void>>();
 
   constructor(
     client: AcpClient,
@@ -515,6 +526,8 @@ export class AmpAcpAgent {
     this.discoverPluginModes = options.discoverPluginModes ?? discoverPluginModesFromDir;
     this.discoverModels = options.discoverModels ?? discoverModelsFromCli;
     this.listAmpThreads = options.listAmpThreads ?? listAmpAccountThreads;
+    this.countCompactions = options.countCompactions ?? readCompactionCount;
+    this.compactionCheckTimeoutMs = options.compactionCheckTimeoutMs ?? AMP_COMPACTION_CHECK_TIMEOUT_MS;
   }
 
   async initialize(request: InitializeRequest): Promise<InitializeResponseWithAgentInfo> {
@@ -593,6 +606,7 @@ export class AmpAcpAgent {
       mcpStatuses: new Map(),
       updatedAt: new Date().toISOString(),
       acpState: createAcpConversionState(),
+      compactions: compactionTrackerFor(null),
     };
     this.sessions.set(sessionId, session);
     await this.persistSessionQuiet(sessionId, session);
@@ -629,6 +643,7 @@ export class AmpAcpAgent {
       }
       session = this.sessionFromMapping(mapping, params);
       this.sessions.set(params.sessionId, session);
+      void this.seedCompactions(session);
       console.error(`[acp] loaded session ${params.sessionId} -> thread ${mapping.threadId}`);
     }
 
@@ -730,6 +745,7 @@ export class AmpAcpAgent {
       ...(mapping.updatedAt ? { updatedAt: mapping.updatedAt } : {}),
       mcpStatuses: new Map(),
       acpState: createAcpConversionState(),
+      compactions: compactionTrackerFor(mapping.threadId),
     };
   }
 
@@ -791,6 +807,7 @@ export class AmpAcpAgent {
     }
     const session = this.sessionFromMapping(mapping, params);
     this.sessions.set(params.sessionId, session);
+    void this.seedCompactions(session);
     await this.publishSessionInfo(params.sessionId, session);
     setImmediate(async () => {
       try {
@@ -810,6 +827,59 @@ export class AmpAcpAgent {
 
   private supportsNotices(): boolean {
     return this.clientCapabilities?.session?.notices != null;
+  }
+
+  private supportsCompactionUpdates(): boolean {
+    return this.clientCapabilities?.session?.compaction != null;
+  }
+
+  /** Bounded by the timeout, shutdown and `signal`; returns on abort without waiting for the CLI to stop. */
+  private async readCompactions(threadId: string, cwd: string, signal?: AbortSignal): Promise<number> {
+    const limit = AbortSignal.any([
+      this.shutdown.signal,
+      AbortSignal.timeout(this.compactionCheckTimeoutMs),
+      ...(signal ? [signal] : []),
+    ]);
+    limit.throwIfAborted();
+    const aborted = new Promise<never>((_, reject) => {
+      limit.addEventListener('abort', () => reject(limit.reason), { once: true });
+    });
+    const read = this.countCompactions(threadId, cwd, limit);
+    const settled: Promise<void> = read.then(() => {}, () => {}).finally(() => this.compactionReads.delete(settled));
+    this.compactionReads.add(settled);
+    return Promise.race([read, aborted]);
+  }
+
+  /** Learn how often a loaded thread was already compacted, so that is not reported as new. */
+  private async seedCompactions(s: SessionState): Promise<void> {
+    if (!s.threadId || !this.supportsCompactionUpdates()) return;
+    try {
+      s.compactions.seed(await this.readCompactions(s.threadId, s.cwd));
+    } catch (e) {
+      console.error('[amp] could not read the compaction count of a loaded thread', e);
+    }
+  }
+
+  /** Report compactions the finished turn hints at. Never fails the turn. */
+  private async reportCompactions(sessionId: string, s: SessionState, signal: AbortSignal): Promise<void> {
+    if (!s.compactions.needsCheck || !s.threadId || signal.aborted || !this.supportsCompactionUpdates()) return;
+    s.compactions.beginCheck();
+    try {
+      const count = await this.readCompactions(s.threadId, s.cwd, signal);
+      for (const ordinal of s.compactions.confirm(count)) {
+        await this.client.sessionUpdate({
+          sessionId,
+          update: {
+            sessionUpdate: 'compaction_update',
+            compactionId: `${s.threadId}:compaction-${ordinal}`,
+            status: 'completed',
+          },
+        });
+        s.compactions.markReported(ordinal);
+      }
+    } catch (e) {
+      if (!signal.aborted) console.error('[amp] could not check the thread for a compaction', e);
+    }
   }
 
   /** Prefer an ACP notice when supported; otherwise keep the text in the transcript. */
@@ -1215,6 +1285,7 @@ export class AmpAcpAgent {
         steer: turn.steer && s.executor === 'local',
       })) {
         turnUsage.add(message);
+        s.compactions.observe(message);
         await this.sendMcpNotices(params.sessionId, s, message);
         await this.sendPermissionDenialNotice(params.sessionId, message);
         if (message.type === 'assistant') {
@@ -1270,6 +1341,7 @@ export class AmpAcpAgent {
         lastUsage = await this.sendUsageUpdate(params.sessionId, turnUsage, lastUsage);
       }
 
+      await this.reportCompactions(params.sessionId, s, turn.controller.signal);
       const usage = turnUsage.toAcp();
       if (turn.cancelled) await this.failOpenToolCalls(params.sessionId, s, transport);
       return { stopReason: turn.cancelled ? 'cancelled' : stopReason, ...(usage ? { usage } : {}) };
@@ -1317,8 +1389,9 @@ export class AmpAcpAgent {
     this.cancelSessionTurns(s, true);
   }
 
-  close(): Promise<void> {
-    return this.transport.closeAll?.() ?? Promise.resolve();
+  async close(): Promise<void> {
+    this.shutdown.abort();
+    await Promise.all([this.transport.closeAll?.(), ...this.compactionReads]);
   }
 
   /**
@@ -1563,6 +1636,11 @@ export class AmpAcpAgent {
     return { version: 1, threadId: params.threadId, archived: params.archived };
   }
 
+}
+
+/** Only a thread this process creates is known to start uncompacted. */
+function compactionTrackerFor(threadId: string | null): CompactionTracker {
+  return new CompactionTracker(threadId || process.env.AMP_ACP_CONTINUE_LATEST ? undefined : 0);
 }
 
 const MAX_ERROR_DETAIL_LENGTH = 2_000;

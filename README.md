@@ -132,6 +132,8 @@ Amp stop reasons are mapped to ACP: `max_tokens` becomes `max_tokens`, `error_ma
 
 When the client advertises `clientCapabilities.session.notices`, failed, denied, or registry-blocked MCP servers and Amp permission denials are sent as live `notice` updates. Clients without that capability receive the same information as an ordinary agent message so it stays visible in the transcript.
 
+When the client advertises `clientCapabilities.session.compaction`, amp-acp sends a `compaction_update` with status `completed` after Amp compacts the thread, so the client can send its instructions again. Amp's stream does not report compaction. If a model call reads much less of the previous prompt from cache than usual, amp-acp reads `compactionCount` from `amp threads context` before it ends the turn, for at most 5 seconds. An expired cache also triggers this check, but not the update. Models that never report cached tokens are not checked. Compactions from before the session was loaded or resumed are not reported.
+
 ### Tool call updates
 
 Tool calls are sent as ACP `tool_call` updates with the programmatic tool name, `in_progress` status, locations, raw input, and a ready-to-render summary. When the tool finishes, the matching `tool_call_update` carries the raw output unchanged, so clients can derive exit codes, command output, or file changes.

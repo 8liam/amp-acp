@@ -36,3 +36,17 @@ export const AMP_EXIT_STDIO_GRACE_MS = 250;
 
 /** Keep at most this much of a CLI process's stderr for error messages. */
 export const AMP_STDERR_MAX_BYTES = 64 * 1024;
+
+/**
+ * Amp's stream never mentions compaction, but it replaces the cached prompt. A
+ * follow-up model call normally reads the whole previous prompt from cache
+ * (412 of 415 measured calls read at least 87%), so a lower share than this
+ * makes amp-acp ask Amp for the thread's compaction count.
+ */
+export const AMP_COMPACTION_CACHE_RATIO = 0.8;
+
+/** Give up on one `amp threads context` after this long; the turn waits for it. It took 0.8 to 1.6 seconds. */
+export const AMP_COMPACTION_CHECK_TIMEOUT_MS = 5 * 1000;
+
+/** Checks per suspected compaction: the turn that saw it, then one retry on the next turn. */
+export const AMP_COMPACTION_CHECK_ATTEMPTS = 2;

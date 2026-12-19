@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Amp's `ask_user_choice` tool is now also disabled for users who have no Amp settings file, and for users whose settings contain comments or trailing commas. It stayed enabled for both, so their turns could still stop on a question.
+- An empty `XDG_CONFIG_HOME` means `~/.config`, as it does for Amp.
+
 ## 0.14.0 - 2026-12-18
 
 Fork release from 8liam/amp-acp: binary archives on GitHub Releases, no npm.
